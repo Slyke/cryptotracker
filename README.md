@@ -83,39 +83,17 @@ See the [user guide](docs/user-guide.md), [HTTP API reference](docs/api.md), [im
 
 ## Image publishing
 
-CryptoTracker is a monorepo with two production images: the main application and the MCP sidecar. The following script builds both from the same tagged commit and publishes `latest`, the release version, and the release version plus commit SHA to Docker Hub and a custom registry:
+Add the container release section of [`.env.example`](.env.example) to your local `.env`. Set `BUILD_VERSION` to the release tag (currently `v0.1.12`) and choose `podman` or `docker` for `BUILDER_BIN`. The script reads only build settings from this file.
+
+Commit the release changes before building so the image labels and embedded build hash identify the source. The script checks any existing Git tag for the release against `HEAD`. It does not create a Git tag.
 
 ```bash
-USERNAME=YOURUSERNAME
-DOMAIN=yourdomain.xyz
-VERSION=v0.1.11
-
-git tag -a "$VERSION" -m "$VERSION"
-# git tag -f -a "$VERSION" -m "$VERSION"
-# git push --force origin "$VERSION"
-
-SHA=$(git rev-parse --short=12 HEAD)
-
-docker build \
-  --build-arg BUILD_HASH="$SHA" \
-  -t cryptotracker:build \
-  -f ./dockerfiles/cryptotracker.Dockerfile \
-  .
-
-docker build \
-  --build-arg BUILD_HASH="$SHA" \
-  -t cryptotracker-mcp:build \
-  ./mcp
-
-for IMAGE in cryptotracker cryptotracker-mcp; do
-  for TAG in latest "$VERSION" "$VERSION-$SHA"; do
-    docker tag "$IMAGE:build" "$USERNAME/$IMAGE:$TAG"
-    docker tag "$IMAGE:build" "$DOMAIN/$USERNAME/$IMAGE:$TAG"
-    docker push "$USERNAME/$IMAGE:$TAG" # Docker Hub
-    docker push "$DOMAIN/$USERNAME/$IMAGE:$TAG" # Custom registry
-  done
-done
+./build.sh                  # Use BUILD_MODE from .env
+./build.sh --build-only     # Build both images locally
+./build.sh --push-only      # Verify both local images and publish them
 ```
+
+The example defaults to local builds. To publish with `./build.sh`, set `BUILD_MODE=build-and-push`, configure `BUILD_USERNAME`, `BUILD_REGISTRY` and an optional `MIRROR_DOMAIN`, and sign in to each registry. Both `cryptotracker` and `cryptotracker-mcp` get the release tag, the release tag with the 12-character Git hash appended, and `latest` (from `PUSH_TAGS`). Use `--version TAG` to override the configured release tag.
 
 ## Quick copy/paste commands
 

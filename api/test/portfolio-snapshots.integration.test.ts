@@ -77,6 +77,11 @@ describe('combined portfolio snapshots', () => {
       }
 
       const service = new PortfolioService(db, runtime);
+      expect(await service.current({ quoteCurrencies: ['CAD', 'USD'] })).toMatchObject({
+        values: { CAD: '230', USD: null },
+        addressValues: { CAD: '200', USD: null },
+        hasUnpricedAddresses: false
+      });
       await service.capture();
       const result = await service.series({
         fromMs: 0,

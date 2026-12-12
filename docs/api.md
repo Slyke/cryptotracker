@@ -59,7 +59,7 @@ granularity values are seconds.
 | `GET /api/settings` | None | Complete database-backed user settings. |
 | `PATCH /api/settings` | Strict partial settings object | Saves supplied fields only. Supports locale/timezone, theme/font/content width, currencies, market source, disagreement threshold, cost-basis method, graph/page/accordion/table preferences, saved Dashboard items/rows, saved calculations, dismissed notices, market-history backfill depth, retention, failed-job retention, and per-integration polling. Applying a retention field also prunes the selected eligible records. |
 | `GET /api/providers/status` | None | Provider enablement, health, contribution/cooldown, and Kraken permission state. |
-| `GET /api/sync/progress` | `failedQuery?`, `failedType?`, `failedPage=1`, `failedPageSize=10` (`10`, `20`, `50`, or `100`) | Generated-at time, active/recent jobs, paginated newest-first terminal failures, market cursors, and Kraken cursors. |
+| `GET /api/sync/progress` | `summary=1` or `activeOnly=1`, `failedQuery?`, `failedType?`, `failedPage=1`, `failedPageSize=10` (`10`, `20`, `50`, or `100`) | With `summary=1`, returns only `progress.activeJobCount` and `progress.addresses` for enabled addresses. The full report includes address coverage, generated time, active/recent jobs, paginated terminal failures and market and Kraken cursors. `activeOnly=1` omits completed jobs from `progress.jobs` while retaining the other sections. |
 | `GET /api/diagnostics/storage` | None | Database kind/size estimate, category/table row counts, retained ranges, and retention explanation. |
 | `GET /api/jobs` | `limit=100`, range `1..500` | Recent jobs. |
 | `GET /api/jobs/:id` | Exact job ID | One job or `404`. |
@@ -91,7 +91,7 @@ granularity values are seconds.
 | `PUT /api/watchlist/currencies` | `{ primaryCurrency, tooltipCurrencies[1..5] }` | Saves the normalized three-letter codes. |
 | `GET /api/market/series` | Required `assetIds`, `from`, `to`; optional `quoteCurrency=CAD`, `source=combined`, `granularity=auto`, `chartMode=line` | Cached market series, candles/points, resolved granularity, provenance, events, quality flags, and missing intervals. Explicit granularities retain sparse older coarse observations and use finer cached observations where available, which supports zooming without fabricating points. `from` must be less than `to`; extremely large range/resolution combinations are rejected. |
 | `GET /api/market/metrics` | `assetIds`, `quoteCurrencies=CAD`; capped at 100 assets and six currencies | Current prices and configured change periods for balance tables. |
-| `GET /api/portfolio/current` | Optional `quoteCurrencies` (up to six) | Current combined address/Kraken quantities valued from the newest cached market observations. Dashboard portfolio cards use this shared valuation. |
+| `GET /api/portfolio/current` | Optional `quoteCurrencies` (up to six) | Combined address/Kraken quantities and `values`, plus `addressValues` for the enabled address portion and `hasUnpricedAddresses` for incomplete balances or missing primary prices. Both totals use the same prices and balance observations. |
 | `GET /api/portfolio/series` | Required `from`, `to`; optional `quoteCurrencies` (up to six), `granularitySeconds=auto` | Locally observed combined address/Kraken portfolio value, event markers, every activated asset denomination, resolved overview granularity, and quality flags. A range ending at the present adds the shared current valuation when it differs from the last 30-minute snapshot. USD is always loaded as an internal reserve quote; `denominationFallbacks` marks points derived through it. `from=0` requests all retained history; long fine-detail requests are bucketed before snapshots and price rows are loaded. |
 | `POST /api/market/backfill` | `{ provider, canonicalAssetId, quoteCurrency, fromMs, toMs, granularitySeconds }` | `202`; queues missing supported provider history. |
 | `POST /api/market/repair` | Same as backfill | `202`; queues an explicit overlapping repair. |
@@ -99,11 +99,11 @@ granularity values are seconds.
 `provider` is `coingecko`, `coinbase`, or `kraken`. A market source is `combined` or one of those
 providers. `chartMode` is `line` or `candlestick`.
 
-The market, portfolio, address, Kraken, and Kraken Earn series routes retain successful identical
-reads for five seconds in a bounded per-API-process cache and coalesce matching in-flight reads.
-Each replica owns its cache independently and reads the database through its normal service on a
-miss. Concurrent market-series reads for the same assets, range, source, and granularity share one
-multi-currency history scan inside that API process.
+When Redis is enabled, saved Dashboard charts use registered plans and revisions. The current
+portfolio and Kraken summary use separate entries keyed by currency set. A refresh keeps the last
+successful value available. Without Redis, the services read the database directly. Concurrent
+requests for the same summary or diagnostic report share an in-flight calculation within an API
+process.
 
 ## Addresses
 
@@ -116,7 +116,7 @@ multi-currency history scan inside that API process.
 | `DELETE /api/addresses/:id` | Exact address ID | `204`; deletes address-specific selections, state, events, and points. |
 | `PUT /api/addresses/:id/assets` | `{ assets: [{ canonicalAssetId, contractOrMint }] }` | Replaces optional token selections, resets the provider cursor, and queues a replay. The native asset remains implicit. |
 | `POST /api/addresses/:id/refresh` | Empty JSON | `202`; queues a manual read-only refresh or reports that the provider is unavailable. |
-| `GET /api/addresses/holdings` | `quoteCurrency=CAD`, optional `quoteCurrencies` (up to six) | Current observed quantities, values, per-currency values, pricing coverage/reason, and history coverage. |
+| `GET /api/addresses/holdings` | `quoteCurrency=CAD`, optional `quoteCurrencies` (up to six) | Current observed quantities, values, per-currency values, pricing coverage/reason, history `completeness`, and a separate `stale` flag for the last check. |
 | `GET /api/addresses/series` | Required `from`, `to`; optional `granularitySeconds=auto`, `quoteCurrency=CAD`, `quoteCurrencies` | Individual and combined address series, events, denomination choices, requested/resolved granularity, and quality/completeness. Generated timelines use per-series and whole-response point budgets. |
 
 Networks are `bitcoin`, `dogecoin`, `ethereum`, `polkadot`, and `solana`. An asset selection contains

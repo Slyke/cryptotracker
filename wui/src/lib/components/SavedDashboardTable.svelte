@@ -241,6 +241,7 @@
         valueCurrency: string;
         pricedCoveragePercent: string;
         completeness: string;
+        stale: boolean;
         oldestReconstructedAt: string | null;
         lastSuccessfulSync: string | null;
       }>;
@@ -273,7 +274,7 @@
               currency: holding.valueCurrency
             }),
         coverage: `${formatPercent(holding.pricedCoveragePercent)}%`,
-        history: holding.completeness,
+        history: holding.stale ? `${holding.completeness} (stale)` : holding.completeness,
         oldest: holding.oldestReconstructedAt
           ? formatDateTime({ value: holding.oldestReconstructedAt, timezone: timezone() })
           : 'not reached',

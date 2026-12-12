@@ -140,12 +140,19 @@ export class DiagnosticsService {
     };
   }
 
+  async syncSummary() {
+    const [queue, addresses] = await Promise.all([this.queue(), this.addresses.progress()]);
+    return { activeJobCount: queue.depth, addresses };
+  }
+
   async syncProgress({
+    activeOnly = false,
     failedQuery = '',
     failedType = '',
     failedPage = 1,
     failedPageSize = 10
   }: {
+    activeOnly?: boolean;
     failedQuery?: string;
     failedType?: string;
     failedPage?: number;
@@ -205,28 +212,26 @@ export class DiagnosticsService {
     const failedPageCount = Math.max(1, Math.ceil(failedTotal / safeFailedPageSize));
     const safeFailedPage = Math.min(Math.max(1, failedPage), failedPageCount);
     const failedOffset = (safeFailedPage - 1) * safeFailedPageSize;
-    const [jobs, failedJobs, failedJobTypes, marketCursors, krakenCursors, enabledAssets] = await Promise.all([
-      this.db.query<{
-        id: string;
-        job_type: string;
-        resource_key: string;
-        status: string;
-        progress_current: number | string;
-        progress_total: number | string | null;
-        cursor_json: string;
-        payload_json: string;
-        last_error_json: string | null;
-        created_at_ms: number | string;
-        updated_at_ms: number | string;
-        completed_at_ms: number | string | null;
-      }>({
+    // The live Settings panel only needs unfinished jobs. Keep completed
+    // work bounded and selected via the time index for the full API report.
+    const recentJobs = activeOnly ? '' : `
+      UNION ALL
+      SELECT id FROM (
+        SELECT id FROM jobs
+        WHERE status = 'completed' AND completed_at_ms >= ?
+        ORDER BY completed_at_ms DESC LIMIT 1000
+      ) AS recent
+    `;
+    const [jobs, failedJobs, failedJobTypes, marketCursors, krakenCursors, enabledAssets, addresses] = await Promise.all([
+      this.db.query<JobRow>({
         sql: `
-          SELECT id, job_type, resource_key, status, progress_current, progress_total,
-                 cursor_json, payload_json, last_error_json, created_at_ms,
-                 updated_at_ms, completed_at_ms
-          FROM jobs
-          WHERE status IN ('queued', 'running', 'retry')
-             OR (status = 'completed' AND completed_at_ms >= ?)
+          WITH candidates AS (
+            SELECT id FROM jobs WHERE status IN ('queued', 'running', 'retry')
+            ${recentJobs}
+          )
+          SELECT jobs.id, job_type, resource_key, status, progress_current, progress_total,
+                 cursor_json, payload_json, last_error_json, created_at_ms, updated_at_ms, completed_at_ms
+          FROM candidates JOIN jobs ON jobs.id = candidates.id
           ORDER BY
             CASE status
               WHEN 'running' THEN 0
@@ -237,7 +242,7 @@ export class DiagnosticsService {
             updated_at_ms DESC
           LIMIT 1000
         `,
-        parameters: [Date.now() - 24 * 60 * 60_000]
+        parameters: activeOnly ? [] : [Date.now() - 24 * 60 * 60_000]
       }),
       this.db.query<JobRow>({
         sql: `
@@ -295,7 +300,8 @@ export class DiagnosticsService {
       }),
       this.db.query<{ canonical_id: string }>({
         sql: 'SELECT canonical_id FROM watched_assets WHERE enabled = 1'
-      })
+      }),
+      this.addresses.progress()
     ]);
     const parseJson = (value: string | null) => {
       try {
@@ -339,6 +345,7 @@ export class DiagnosticsService {
     };
     return {
       generatedAt: new Date().toISOString(),
+      addresses,
       jobs: visibleJobs.map(mapJob),
       failedJobs: {
         items: failedJobs.map(mapJob),

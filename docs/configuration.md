@@ -125,18 +125,23 @@ default spacing/burst/refill policy than the generic provider default.
 | `postgresPassword` | PostgreSQL mode. |
 | `redisPassword` | Optional when Redis caching is enabled; omit it for an unauthenticated in-cluster Redis service. |
 
-### Optional Redis dashboard graph cache
+### Optional Redis dashboard cache
 
-Redis is an optional L2 cache for saved chart requests across every dashboard index. A dashboard
-request registers the current chart query settings and refreshes a shared activity timestamp. Cache
-misses, expired entries, connection failures, and setting revisions all fall through to PostgreSQL;
-Redis is never treated as authoritative data.
+Redis caches saved charts across all dashboards. A dashboard request registers chart settings
+and refreshes a shared activity timestamp. Missing or expired entries and connection failures
+fall back to the configured database.
 
 While a dashboard is active, successful scheduled or manual synchronization jobs refresh only
 registered plans affected by graph-visible database changes. Warming stops after the database-backed
 dashboard inactivity preference (60 minutes by default) and resumes on the next dashboard request.
-The first request after an inactive window intentionally invalidates the old materializations so it
-may be slower while current values are rebuilt.
+After inactivity the previous successful charts remain available while the API refreshes them.
+Warm-up checks whether a result exists in Redis without downloading its chart data.
+
+The current portfolio, including its address subtotal, and the Kraken summary use separate
+currency-specific entries. The API refreshes a summary in the background on a read after 60 seconds
+or when a relevant sync changes data. Proactive summary refreshes stop ten minutes after the last
+request for that currency set. Changing valuation preferences or the address selection rotates the
+affected summary keys immediately.
 
 Direct deployment overrides are `CRYPTOTRACKER_REDIS_ENABLED`, `CRYPTOTRACKER_REDIS_URL`,
 `CRYPTOTRACKER_REDIS_KEY_PREFIX`, `CRYPTOTRACKER_REDIS_RESULT_TTL_SECONDS`,

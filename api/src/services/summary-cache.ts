@@ -40,7 +40,7 @@ export class SummaryCacheService {
     // Include valuation defaults so changing deployment configuration cannot reuse
     // totals calculated with different pricing rules.
     const defaults = createHash('sha256').update(JSON.stringify(runtime.config.ui)).digest('hex');
-    this.baseKey = `${runtime.config.cache.redis.keyPrefix}:dashboard-summaries:v1:${defaults}`;
+    this.baseKey = `${runtime.config.cache.redis.keyPrefix}:dashboard-summaries:v2:${defaults}`;
   }
 
   private get ttl() { return this.runtime.config.cache.redis.resultTtlSeconds; }

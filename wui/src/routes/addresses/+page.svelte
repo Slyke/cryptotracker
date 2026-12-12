@@ -73,6 +73,8 @@
     enabled: boolean;
     history: {
       status: string;
+      completeness: string;
+      stale: boolean;
       oldestReconstructedAt: string | null;
       lastSuccessfulSync: string | null;
       warnings: unknown[];
@@ -99,6 +101,7 @@
     currentValues: Record<string, string | null>;
     valueCurrency: string;
     completeness: string;
+    stale: boolean;
     oldestReconstructedAt: string | null;
     lastSuccessfulSync: string | null;
     pricedCoveragePercent: string;
@@ -378,22 +381,31 @@
   };
 
   const partialMessage = () => {
-    const unavailable = addresses
-      .filter((item) => !item.history.providerHistoryAvailable)
+    const tracked = addresses.filter((item) => item.enabled);
+    const unavailable = tracked
+      .filter((item) => item.history.status === 'unavailable')
       .map((item) => item.label);
-    const incomplete = addresses
+    const withoutArchive = tracked
+      .filter((item) => item.history.status !== 'unavailable' && !item.history.providerHistoryAvailable)
+      .map((item) => item.label);
+    const incomplete = tracked
       .filter((item) => (
-        item.history.status !== 'complete'
+        item.history.completeness !== 'complete'
         && item.history.providerHistoryAvailable
       ))
-      .map((item) => `${item.label} (${item.history.status})`);
-    const workActive = addresses.some((item) => item.history.workActive);
+      .map((item) => `${item.label} (${item.history.completeness})`);
+    const stale = tracked.filter((item) => item.history.stale).map((item) => item.label);
+    const failed = tracked.filter((item) => item.history.status === 'error').map((item) => item.label);
+    const workActive = tracked.some((item) => item.history.workActive);
     const unpricedCount = holdings.filter((holding) => Number(holding.pricedCoveragePercent) < 100).length;
     const parts = [];
-    if (unavailable.length > 0) {
-      parts.push(`Historical transaction provider unavailable for ${unavailable.join(', ')}. Current balances are still sampled and retained, but earlier ETH/ERC-20 balances require a configured Etherscan API key.`);
+    if (unavailable.length > 0) parts.push(`The provider is unavailable for ${unavailable.join(', ')}.`);
+    if (withoutArchive.length > 0) {
+      parts.push(`Historical transaction provider unavailable for ${withoutArchive.join(', ')}. Current balances are still sampled and retained, but earlier ETH/ERC-20 balances require a configured Etherscan API key.`);
     }
-    if (incomplete.length > 0) parts.push(`Incomplete provider history: ${incomplete.join(', ')}.`);
+    if (incomplete.length > 0) parts.push(`History is incomplete for ${incomplete.join(', ')}.`);
+    if (stale.length > 0) parts.push(`The last check is out of date for ${stale.join(', ')}.`);
+    if (failed.length > 0) parts.push(`The latest refresh failed for ${failed.join(', ')}.`);
     if (unpricedCount > 0) parts.push(`${unpricedCount} holding${unpricedCount === 1 ? ' is' : 's are'} not fully priced.`);
     if (workActive) {
       parts.push('Synchronization is active. Settings → Synchronization shows live work and the oldest point reached.');
@@ -805,7 +817,7 @@
 
   {#if error}<div class="alert danger" role="alert">{error}</div>{/if}
   {#if message}<div class="alert mid" role="status">{message}</div>{/if}
-  {#if addresses.some((item) => item.history.status !== 'complete')}
+  {#if addresses.some((item) => item.enabled && item.history.status !== 'complete')}
     <div class="alert warning">{partialMessage()}</div>
   {/if}
 
@@ -1075,7 +1087,7 @@
                             ? `${formatPercent(holding.pricedCoveragePercent)}% priced`
                             : 'unavailable'}
                         {:else if columnId === 'history'}
-                          {holding.completeness}
+                          {holding.completeness}{holding.stale ? ' (stale)' : ''}
                         {:else if columnId === 'oldest'}
                           {formatDate(holding.oldestReconstructedAt)}
                         {:else if columnId === 'lastSync'}

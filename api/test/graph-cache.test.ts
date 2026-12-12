@@ -69,7 +69,8 @@ describe('dashboard graph cache request logging', () => {
     const { logger, service } = await createService();
     const client = {
       isReady: true,
-      hGet: vi.fn().mockResolvedValue(null)
+      hGet: vi.fn().mockResolvedValue(null),
+      get: vi.fn().mockResolvedValue('unregistered')
     };
     setClient({ service, client });
     const load = vi.fn().mockResolvedValue([{ time: 1, value: 2 }]);
@@ -125,7 +126,8 @@ describe('dashboard graph cache request logging', () => {
     const { logger, service } = await createService();
     const client = {
       isReady: true,
-      hGet: vi.fn().mockRejectedValue(new Error('lookup failed'))
+      hGet: vi.fn().mockRejectedValue(new Error('lookup failed')),
+      get: vi.fn().mockResolvedValue(null)
     };
     setClient({ service, client });
     const load = vi.fn().mockResolvedValue([{ time: 1, value: 2 }]);

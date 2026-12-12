@@ -56,7 +56,7 @@ export const chartDenominationsAt = ({
   };
 };
 
-interface HistoricalPriceRow {
+export interface HistoricalPriceRow {
   provider: string;
   canonical_asset_id: string;
   quote_currency: string;
@@ -90,6 +90,89 @@ export const enabledChartDenominations = async ({
   }));
 };
 
+export const historicalPriceRows = async ({
+  db, assetIds, quoteCurrencies, fromMs, toMs, queryGranularitySeconds
+}: {
+  db: AppDatabase;
+  assetIds: string[];
+  quoteCurrencies: string[];
+  fromMs: number;
+  toMs: number;
+  queryGranularitySeconds?: number | undefined;
+}) => {
+  if (!assetIds.length || !quoteCurrencies.length) return [];
+  const lowerBound = Math.max(0, fromMs - 7 * 24 * 60 * 60_000);
+  // A single valuation only uses the newest eligible bucket per pair. Seek
+  // through the asset/quote/time index before ranking competing observations.
+  if (fromMs === toMs) {
+    const values = (items: string[]) => items.map(() => '(CAST(? AS TEXT))').join(', ');
+    return db.query<HistoricalPriceRow>({
+      sql: `
+        WITH assets(asset) AS (VALUES ${values(assetIds)}),
+             currencies(currency) AS (VALUES ${values(quoteCurrencies)}),
+             latest AS MATERIALIZED (
+               SELECT asset, currency, (
+                 SELECT bucket_start_ms FROM market_points
+                 WHERE canonical_asset_id = asset AND quote_currency = currency
+                   AND bucket_start_ms BETWEEN ? AND ?
+                 ORDER BY bucket_start_ms DESC LIMIT 1
+               ) AS newest
+               FROM assets CROSS JOIN currencies
+             ),
+             ranked_points AS (
+               SELECT provider, canonical_asset_id, quote_currency, bucket_start_ms,
+                      granularity_seconds, close_value, data_kind,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY asset, currency, provider
+                        ORDER BY granularity_seconds, CASE WHEN data_kind = 'native' THEN 0 ELSE 1 END
+                      ) AS bucket_rank
+               FROM latest
+               JOIN market_points ON canonical_asset_id = asset
+                 AND quote_currency = currency AND bucket_start_ms = newest
+             )
+        SELECT provider, canonical_asset_id, quote_currency, bucket_start_ms,
+               granularity_seconds, close_value, data_kind
+        FROM ranked_points WHERE bucket_rank = 1
+        ORDER BY canonical_asset_id, quote_currency, granularity_seconds, provider
+      `,
+      parameters: [...assetIds, ...quoteCurrencies, lowerBound, toMs]
+    });
+  }
+  return db.query<HistoricalPriceRow>({
+    sql: `
+      WITH ranked_points AS (
+        SELECT provider, canonical_asset_id, quote_currency, bucket_start_ms,
+               granularity_seconds, close_value, data_kind,
+               ROW_NUMBER() OVER (
+                 PARTITION BY provider, canonical_asset_id, quote_currency,
+                              CAST(bucket_start_ms / ? AS INTEGER)
+                 ORDER BY bucket_start_ms DESC,
+                          granularity_seconds ASC,
+                          CASE WHEN data_kind = 'native' THEN 0 ELSE 1 END
+               ) AS bucket_rank
+        FROM market_points
+        WHERE canonical_asset_id IN (${assetIds.map(() => '?').join(', ')})
+          AND quote_currency IN (${quoteCurrencies.map(() => '?').join(', ')})
+          AND bucket_start_ms >= ?
+          AND bucket_start_ms <= ?
+      )
+      SELECT provider, canonical_asset_id, quote_currency, bucket_start_ms,
+             granularity_seconds, close_value, data_kind
+      FROM ranked_points
+      WHERE bucket_rank = 1
+      ORDER BY canonical_asset_id, quote_currency, bucket_start_ms,
+               granularity_seconds, provider, data_kind DESC
+    `,
+    parameters: [
+      Math.max(1, Math.floor(queryGranularitySeconds ?? 300)) * 1_000,
+      ...assetIds,
+      ...quoteCurrencies,
+      lowerBound,
+      toMs
+    ]
+  });
+};
+
 export const historicalPriceLookups = async ({
   db,
   assetIds,
@@ -113,41 +196,10 @@ export const historicalPriceLookups = async ({
       .map((currency) => currency.toUpperCase())
       .filter((currency) => /^[A-Z]{3}$/.test(currency))
   )];
-  const rows = normalizedAssetIds.length === 0 || normalizedCurrencies.length === 0
-    ? []
-    : await db.query<HistoricalPriceRow>({
-        sql: `
-          WITH ranked_points AS (
-            SELECT provider, canonical_asset_id, quote_currency, bucket_start_ms,
-                   granularity_seconds, close_value, data_kind,
-                   ROW_NUMBER() OVER (
-                     PARTITION BY provider, canonical_asset_id, quote_currency,
-                                  CAST(bucket_start_ms / ? AS INTEGER)
-                     ORDER BY bucket_start_ms DESC,
-                              granularity_seconds ASC,
-                              CASE WHEN data_kind = 'native' THEN 0 ELSE 1 END
-                   ) AS bucket_rank
-            FROM market_points
-            WHERE canonical_asset_id IN (${normalizedAssetIds.map(() => '?').join(', ')})
-              AND quote_currency IN (${normalizedCurrencies.map(() => '?').join(', ')})
-              AND bucket_start_ms >= ?
-              AND bucket_start_ms <= ?
-          )
-          SELECT provider, canonical_asset_id, quote_currency, bucket_start_ms,
-                 granularity_seconds, close_value, data_kind
-          FROM ranked_points
-          WHERE bucket_rank = 1
-          ORDER BY canonical_asset_id, quote_currency, bucket_start_ms,
-                   granularity_seconds, provider, data_kind DESC
-        `,
-        parameters: [
-          Math.max(1, Math.floor(queryGranularitySeconds ?? 300)) * 1_000,
-          ...normalizedAssetIds,
-          ...normalizedCurrencies,
-          Math.max(0, fromMs - 7 * 24 * 60 * 60_000),
-          toMs
-        ]
-      });
+  const rows = await historicalPriceRows({
+    db, assetIds: normalizedAssetIds, quoteCurrencies: normalizedCurrencies,
+    fromMs, toMs, queryGranularitySeconds
+  });
   const byAssetAndCurrency = Map.groupBy(
     rows,
     (row) => `${row.canonical_asset_id}:${row.quote_currency.toUpperCase()}`

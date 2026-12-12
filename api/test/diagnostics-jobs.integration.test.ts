@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { AddressService } from '../src/services/addresses.js';
 import { DiagnosticsService } from '../src/services/diagnostics.js';
 import { openMigratedTestDatabase } from './helpers.js';
 
@@ -38,13 +39,24 @@ describe('synchronization job diagnostics', () => {
         parameters: [now, now]
       });
 
-      const progress = await new DiagnosticsService(
+      await db.run({
+        sql: `INSERT INTO jobs(id, job_type, resource_key, idempotency_key, priority, status,
+                  created_at_ms, updated_at_ms, completed_at_ms)
+              VALUES ('done', 'fixture.sync', 'done', 'done-key', 10, 'completed', ?, ?, ?)`,
+        parameters: [now, now, now]
+      });
+      const service = new DiagnosticsService(
         db,
         runtime,
         null as never,
-        null as never,
+        new AddressService(db, runtime, new Map(), null as never),
         null as never
-      ).syncProgress({
+      );
+      expect(await service.syncSummary()).toEqual({ activeJobCount: 1, addresses: [] });
+      const active = await service.syncProgress({ activeOnly: true });
+      expect(active.jobs.map((job) => job.id)).toEqual(['active']);
+      expect(active.failedJobs.total).toBe(25);
+      const progress = await service.syncProgress({
         failedQuery: 'needle',
         failedPage: 2,
         failedPageSize: 10
@@ -59,7 +71,7 @@ describe('synchronization job diagnostics', () => {
       expect(progress.failedJobs.items).toHaveLength(5);
       expect(progress.failedJobs.items.every((job) => job.target.includes('needle'))).toBe(true);
       expect(progress.failedJobs.types).toEqual(['address.fixture', 'market.fixture']);
-      expect(progress.jobs.map((job) => job.id)).toContain('active');
+      expect(progress.jobs.map((job) => job.id)).toEqual(['active', 'done']);
       expect(progress.jobs.every((job) => job.status !== 'failed')).toBe(true);
     } finally {
       await db.close();

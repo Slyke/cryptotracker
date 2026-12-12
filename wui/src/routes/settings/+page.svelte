@@ -3,6 +3,7 @@
   import ReorderableBlock from '../../lib/components/ReorderableBlock.svelte';
   import { apiBinaryRequest, apiRequest, setDocumentPreferences } from '$lib/api';
   import { persistAccordionState } from '$lib/accordion-state';
+  import type { AddressProgress } from '$lib/address-progress';
   import {
     formatDateTime,
     historyDepthRetentionWarning,
@@ -95,6 +96,7 @@
   type SyncProgress = {
     generatedAt: string;
     jobs: SyncJob[];
+    addresses: AddressProgress[];
     failedJobs: {
       items: SyncJob[];
       total: number;
@@ -121,46 +123,11 @@
     }>;
   };
 
-  let settings: Settings = {
-    locale: 'en-CA',
-    timezone: 'America/Vancouver',
-    theme: 'dark',
-    font: 'ui-mono',
-    contentWidth: 'standard',
-    primaryCurrency: 'CAD',
-    tooltipCurrencies: ['CAD'],
-    marketSource: 'combined',
-    providerDisagreementThresholdPercent: 5,
-    costBasisMethod: 'acb',
-    graphDefaults: {},
-    pageLayouts: {},
-    collapsedBlocks: {},
-    tableColumns: {},
-    tableRows: {},
-    savedGraphs: [],
-    dashboards: [],
-    dashboardRows: [],
-    dashboardGraphColumns: 2,
-    dismissedNotices: [],
-    retentionDays: null,
-    marketHistoryBackfillDays: 5 * 365,
-    failedJobRetentionHours: 720,
-    dashboardCacheInactivityMinutes: 60,
-    pollingIntervalsMinutes: {
-      marketCoinGecko: 30,
-      marketCoinbase: 15,
-      marketKraken: 15,
-      assetCatalog: 1_440,
-      addresses: 30,
-      krakenAccount: 5
-    }
-  };
-  let tooltipCurrencyText = 'CAD';
+  let settings: Settings;
+  let tooltipCurrencyText = '';
   let retentionMode: 'forever' | 'limited' = 'forever';
-  let originalRetentionDays: number | null = null;
-  let marketHistoryBackfillValue = String(5 * 365);
-  let failedJobRetentionValue = '720';
-  let originalFailedJobRetentionHours: number | null = null;
+  let marketHistoryBackfillValue = '';
+  let failedJobRetentionValue = '';
   let storage: {
     databaseKind: string;
     databaseEstimatedBytes: number;
@@ -197,7 +164,14 @@
   let selectedRestoreDomains: string[] = [];
   let restoreConfirmed = false;
   let restoreBusy = false;
-  let syncTimer: ReturnType<typeof setInterval> | null = null;
+  let syncTimer: ReturnType<typeof setTimeout> | null = null;
+  let syncPending = false;
+  let destroyed = false;
+  let syncError = false;
+  let storageError = false;
+  let providersError = false;
+  let loadingSettings = true;
+  let savedSettings: Settings | null = null;
   let saving = false;
   let error = '';
   let message = '';
@@ -211,7 +185,7 @@
   let marketCoverageState = '';
   let filteredMarketCoverage: MarketCursor[] = [];
   let retentionHistoryWarning: string | null = null;
-  const pollingIntervalOptions = [
+  const pollingPresets = [
     { minutes: 5, label: 'Every 5 minutes' },
     { minutes: 10, label: 'Every 10 minutes' },
     { minutes: 15, label: 'Every 15 minutes' },
@@ -223,6 +197,13 @@
     { minutes: 1_440, label: 'Every day' },
     { minutes: 10_080, label: 'Every week' }
   ];
+  // The API accepts custom intervals between the presets.
+  $: pollingIntervalOptions = [
+    ...pollingPresets,
+    ...[...new Set(Object.values(savedSettings?.pollingIntervalsMinutes ?? {}))]
+      .filter((minutes) => !pollingPresets.some((option) => option.minutes === minutes))
+      .map((minutes) => ({ minutes, label: `Every ${minutes} minutes` }))
+  ].sort((a, b) => a.minutes - b.minutes);
   const dashboardCacheInactivityOptions = [
     { minutes: 10, label: '10 minutes' },
     { minutes: 20, label: '20 minutes' },
@@ -249,7 +230,7 @@
       : 'not reached'
   );
 
-  const activeJobs = () => syncProgress?.jobs.filter((job) => (
+  $: activeJobs = syncProgress?.jobs.filter((job) => (
     ['queued', 'running', 'retry'].includes(job.status)
   )) ?? [];
   $: failedJobItems = syncProgress?.failedJobs.items ?? [];
@@ -276,7 +257,7 @@
       ].some((value) => String(value ?? '').toLowerCase().includes(normalized)))
     ));
   }
-  $: retentionHistoryWarning = historyDepthRetentionWarning({
+  $: retentionHistoryWarning = !settings ? null : historyDepthRetentionWarning({
     retentionDays: retentionMode === 'forever'
       ? null
       : Math.max(1, Math.round(Number(settings.retentionDays ?? 365))),
@@ -315,54 +296,94 @@
     )) ?? null
   );
 
+  const syncQuery = () => new URLSearchParams({
+    activeOnly: '1',
+    failedQuery: failedJobSearch,
+    failedType: failedJobType,
+    failedPage: String(failedJobPage),
+    failedPageSize: String(failedJobPageSize)
+  }).toString();
+
   const pollSync = async () => {
+    if (syncTimer) clearTimeout(syncTimer);
+    if (syncPending || destroyed || !savedSettings || settings.collapsedBlocks.settings?.includes('sync')) return;
+    syncPending = true;
+    const query = syncQuery();
+    let delay = 3_000;
     try {
-      const params = new URLSearchParams({
-        failedQuery: failedJobSearch,
-        failedType: failedJobType,
-        failedPage: String(failedJobPage),
-        failedPageSize: String(failedJobPageSize)
-      });
       const payload = await apiRequest<{ progress: SyncProgress }>({
-        url: `/api/sync/progress?${params}`
+        url: '/api/sync/progress?' + query
       });
+      if (query !== syncQuery()) {
+        delay = 0;
+        return;
+      }
       syncProgress = payload.progress;
       failedJobPage = payload.progress.failedJobs.page;
+      syncError = false;
     } catch {
-      // Keep the last successful progress snapshot while the next poll retries.
+      syncError = true;
+    } finally {
+      syncPending = false;
+      if (!destroyed) syncTimer = setTimeout(pollSync, delay);
     }
+  };
+
+  const loadStorage = async () => {
+    storageError = false;
+    try {
+      const payload = await apiRequest<{ storage: NonNullable<typeof storage> }>({
+        url: '/api/diagnostics/storage'
+      });
+      storage = payload.storage;
+    } catch {
+      storageError = true;
+    }
+  };
+
+  const loadProviders = async () => {
+    providersError = false;
+    try {
+      providers = (await apiRequest<{ providers: unknown }>({ url: '/api/providers/status' })).providers;
+    } catch {
+      providersError = true;
+    }
+  };
+
+  const applySettings = (value: Settings) => {
+    settings = { ...value, pollingIntervalsMinutes: { ...value.pollingIntervalsMinutes } };
+    settings.dashboards = normalizeDashboards({
+      dashboards: settings.dashboards,
+      legacyRows: settings.dashboardRows,
+      savedGraphs: settings.savedGraphs,
+      defaultColumns: settings.dashboardGraphColumns
+    });
+    settings.dashboardRows = settings.dashboards[0]?.rows ?? [];
+    tooltipCurrencyText = settings.tooltipCurrencies.join(', ');
+    retentionMode = settings.retentionDays === null ? 'forever' : 'limited';
+    marketHistoryBackfillValue = settings.marketHistoryBackfillDays === null
+      ? 'maximum'
+      : String(settings.marketHistoryBackfillDays);
+    failedJobRetentionValue = settings.failedJobRetentionHours === null
+      ? 'forever'
+      : String(settings.failedJobRetentionHours);
+    setDocumentPreferences(settings);
+    savedSettings = value;
+  };
+
+  const previewAppearance = async () => {
+    await tick();
+    setDocumentPreferences(settings);
   };
 
   const load = async () => {
     error = '';
+    loadingSettings = true;
+    savedSettings = null;
     try {
-      const [settingsPayload, storagePayload, providerPayload, progressPayload] = await Promise.all([
-        apiRequest<{ settings: Settings }>({ url: '/api/settings' }),
-        apiRequest<{ storage: NonNullable<typeof storage> }>({ url: '/api/diagnostics/storage' }),
-        apiRequest<{ providers: unknown }>({ url: '/api/providers/status' }),
-        apiRequest<{ progress: SyncProgress }>({ url: '/api/sync/progress' })
-      ]);
-      settings = settingsPayload.settings;
-      settings.dashboards = normalizeDashboards({
-        dashboards: settings.dashboards,
-        legacyRows: settings.dashboardRows,
-        savedGraphs: settings.savedGraphs,
-        defaultColumns: settings.dashboardGraphColumns
-      });
-      settings.dashboardRows = settings.dashboards[0]?.rows ?? [];
-      tooltipCurrencyText = settings.tooltipCurrencies.join(', ');
-      originalRetentionDays = settings.retentionDays;
-      retentionMode = settings.retentionDays === null ? 'forever' : 'limited';
-      marketHistoryBackfillValue = settings.marketHistoryBackfillDays === null
-        ? 'maximum'
-        : String(settings.marketHistoryBackfillDays);
-      originalFailedJobRetentionHours = settings.failedJobRetentionHours;
-      failedJobRetentionValue = settings.failedJobRetentionHours === null
-        ? 'forever'
-        : String(settings.failedJobRetentionHours);
-      storage = storagePayload.storage;
-      providers = providerPayload.providers;
-      syncProgress = progressPayload.progress;
+      const payload = await apiRequest<{ settings: Settings }>({ url: '/api/settings' });
+      if (destroyed) return;
+      applySettings(payload.settings);
       pageOrder = normalizeOrder({ saved: settings.pageLayouts.settings, defaults: defaultPageOrder });
       if (window.location.hash === '#dashboard-items') {
         settings.collapsedBlocks = {
@@ -370,13 +391,20 @@
           settings: (settings.collapsedBlocks.settings ?? []).filter((id) => id !== 'graphs')
         };
       }
-      setDocumentPreferences(settings);
+      void pollSync();
+      if (!settings.collapsedBlocks.settings?.includes('storage')) void loadStorage();
+      if (!settings.collapsedBlocks.settings?.includes('providers')) void loadProviders();
     } catch (caught) {
+      savedSettings = null;
       error = caught instanceof Error ? caught.message : 'Settings failed to load.';
+    } finally {
+      loadingSettings = false;
     }
   };
 
   const save = async () => {
+    const original = savedSettings;
+    if (!original || saving) return;
     saving = true;
     error = '';
     message = '';
@@ -395,7 +423,7 @@
         : Number(marketHistoryBackfillValue);
       if (
         retentionDays !== null
-        && retentionDays !== originalRetentionDays
+        && retentionDays !== original.retentionDays
         && !confirm(
           `Keep only ${retentionDays} days of market points and derived portfolio snapshots? `
           + 'Older points will be permanently removed. Transactions, exchange activity, and cost-basis records are preserved.'
@@ -405,53 +433,55 @@
       }
       if (
         failedJobRetentionHours !== null
-        && failedJobRetentionHours !== originalFailedJobRetentionHours
+        && failedJobRetentionHours !== original.failedJobRetentionHours
         && !confirm(`Remove failed synchronization jobs older than ${failedJobRetentionHours} hours? This cannot be undone.`)
       ) {
+        return;
+      }
+      // Reapplying unchanged retention and currency settings would prune
+      // records and invalidate the summary cache on every save.
+      const fields = {
+        locale: settings.locale,
+        timezone: settings.timezone,
+        theme: settings.theme,
+        font: settings.font,
+        contentWidth: settings.contentWidth,
+        primaryCurrency: settings.primaryCurrency,
+        tooltipCurrencies,
+        marketSource: settings.marketSource,
+        providerDisagreementThresholdPercent: settings.providerDisagreementThresholdPercent,
+        costBasisMethod: settings.costBasisMethod,
+        retentionDays,
+        marketHistoryBackfillDays,
+        failedJobRetentionHours,
+        dashboardCacheInactivityMinutes: settings.dashboardCacheInactivityMinutes,
+        pollingIntervalsMinutes: settings.pollingIntervalsMinutes
+      };
+      const changes = Object.fromEntries(
+        (Object.keys(fields) as (keyof typeof fields)[])
+          .filter((key) => JSON.stringify(fields[key]) !== JSON.stringify(original[key]))
+          .map((key) => [key, fields[key]])
+      );
+      if (!Object.keys(changes).length) {
+        message = 'No changes to save.';
         return;
       }
       const payload = await apiRequest<{ settings: Settings }>({
         url: '/api/settings',
         method: 'PATCH',
-        body: {
-          locale: settings.locale,
-          timezone: settings.timezone,
-          theme: settings.theme,
-          font: settings.font,
-          contentWidth: settings.contentWidth,
-          primaryCurrency: settings.primaryCurrency,
-          tooltipCurrencies,
-          marketSource: settings.marketSource,
-          providerDisagreementThresholdPercent: settings.providerDisagreementThresholdPercent,
-          costBasisMethod: settings.costBasisMethod,
-          retentionDays,
-          marketHistoryBackfillDays,
-          failedJobRetentionHours,
-          dashboardCacheInactivityMinutes: settings.dashboardCacheInactivityMinutes,
-          pollingIntervalsMinutes: settings.pollingIntervalsMinutes
-        }
+        body: changes
       });
-      settings = payload.settings;
-      originalRetentionDays = settings.retentionDays;
-      marketHistoryBackfillValue = settings.marketHistoryBackfillDays === null
-        ? 'maximum'
-        : String(settings.marketHistoryBackfillDays);
-      originalFailedJobRetentionHours = settings.failedJobRetentionHours;
-      failedJobRetentionValue = settings.failedJobRetentionHours === null
-        ? 'forever'
-        : String(settings.failedJobRetentionHours);
-      tooltipCurrencyText = settings.tooltipCurrencies.join(', ');
-      setDocumentPreferences(settings);
+      applySettings(payload.settings);
       const historyDepthLabel = settings.marketHistoryBackfillDays === null
         ? 'maximum available market history'
         : `${settings.marketHistoryBackfillDays.toLocaleString()} days of market history`;
       message = settings.retentionDays === null
         ? `Settings saved. Historical points and snapshots will be kept forever; synchronization targets ${historyDepthLabel}.`
         : `Settings saved. Historical points and snapshots are limited to ${settings.retentionDays} days; synchronization targets ${historyDepthLabel}.`;
-      const storagePayload = await apiRequest<{ storage: NonNullable<typeof storage> }>({
-        url: '/api/diagnostics/storage'
-      });
-      storage = storagePayload.storage;
+      if (Object.hasOwn(changes, 'retentionDays') || Object.hasOwn(changes, 'failedJobRetentionHours')) {
+        if (!settings.collapsedBlocks.settings?.includes('storage')) void loadStorage();
+        void pollSync();
+      }
     } catch (caught) {
       error = caught instanceof Error ? caught.message : 'Settings could not be saved.';
     } finally {
@@ -473,6 +503,11 @@
     });
     settings.collapsedBlocks = { ...settings.collapsedBlocks, settings: collapsed };
     settings = { ...settings };
+    if (!collapsed.includes(event.detail.id)) {
+      if (event.detail.id === 'sync') void pollSync();
+      if (event.detail.id === 'storage') void loadStorage();
+      if (event.detail.id === 'providers') void loadProviders();
+    }
     await savePreferences({ collapsedBlocks: settings.collapsedBlocks });
   };
 
@@ -636,7 +671,8 @@
 
   const applyFailedJobFilters = () => {
     failedJobPage = 1;
-    void pollSync();
+    if (syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(pollSync, 250);
   };
 
   const setFailedJobPageSize = (pageSize: number) => {
@@ -659,10 +695,10 @@
         document.getElementById('dashboard-items')?.scrollIntoView({ block: 'start' });
       }
     })();
-    syncTimer = setInterval(() => void pollSync(), 3_000);
     return () => {
+      destroyed = true;
       if (exportTimer) clearInterval(exportTimer);
-      if (syncTimer) clearInterval(syncTimer);
+      if (syncTimer) clearTimeout(syncTimer);
     };
   });
 </script>
@@ -677,6 +713,11 @@
   {#if error}<div class="alert danger" role="alert">{error}</div>{/if}
   {#if message}<div class="alert mid" role="status">{message}</div>{/if}
 
+  {#if loadingSettings}
+    <p role="status">Loading saved settings…</p>
+  {:else if !savedSettings}
+    <button type="button" on:click={load}>Retry loading settings</button>
+  {:else}
   {#each pageOrder as blockId, index}
     <ReorderableBlock
       {blockId}
@@ -691,7 +732,7 @@
         <section class="panel">
           <p class="eyebrow">User context</p>
           <h2>Locale, appearance, currency, and calculations</h2>
-          <form class="settings-form" on:submit|preventDefault={save}>
+          <form class="settings-form" inert={saving} on:submit|preventDefault={save}>
             <fieldset>
               <legend>Time and locale</legend>
               <div class="settings-grid two">
@@ -711,14 +752,17 @@
               <div class="settings-grid three">
                 <div class="field">
                   <label for="theme">Theme</label>
-                  <select id="theme" bind:value={settings.theme} on:change={() => setDocumentPreferences(settings)}>
+                  <select id="theme" bind:value={settings.theme} on:change={previewAppearance}>
                     <option value="dark">Dark</option>
                     <option value="light">Light</option>
                   </select>
                 </div>
                 <div class="field">
                   <label for="font">Font</label>
-                  <select id="font" bind:value={settings.font} on:change={() => setDocumentPreferences(settings)}>
+                  <select id="font" bind:value={settings.font} on:change={previewAppearance}>
+                    {#if !['ui-mono', 'generic-mono', 'sf-mono', 'menlo', 'monaco', 'cascadia-mono', 'consolas', 'courier-new'].includes(savedSettings.font)}
+                      <option value={savedSettings.font}>{savedSettings.font}</option>
+                    {/if}
                     <option value="ui-mono">UI mono stack</option>
                     <option value="generic-mono">Generic mono</option>
                     <option value="sf-mono">SF Mono</option>
@@ -731,7 +775,7 @@
                 </div>
                 <div class="field">
                   <label for="content-width">Content width</label>
-                  <select id="content-width" bind:value={settings.contentWidth} on:change={() => setDocumentPreferences(settings)}>
+                  <select id="content-width" bind:value={settings.contentWidth} on:change={previewAppearance}>
                     <option value="min">Minimum</option>
                     <option value="1080">1080px</option>
                     <option value="standard">Standard</option>
@@ -875,6 +919,9 @@
                 <div class="field">
                   <label for="market-history-backfill">Automatically synchronize prices back to</label>
                   <select id="market-history-backfill" bind:value={marketHistoryBackfillValue}>
+                    {#if savedSettings.marketHistoryBackfillDays !== null && ![365, 730, 1825, 3650, 7300].includes(savedSettings.marketHistoryBackfillDays)}
+                      <option value={String(savedSettings.marketHistoryBackfillDays)}>{savedSettings.marketHistoryBackfillDays} days</option>
+                    {/if}
                     <option value="365">1 year</option>
                     <option value="730">2 years</option>
                     <option value="1825">5 years (default)</option>
@@ -902,6 +949,9 @@
                 <div class="field">
                   <label for="failed-job-retention">Remove failed synchronization jobs after</label>
                   <select id="failed-job-retention" bind:value={failedJobRetentionValue}>
+                    {#if savedSettings.failedJobRetentionHours !== null && ![1, 24, 168, 720, 8760].includes(savedSettings.failedJobRetentionHours)}
+                      <option value={String(savedSettings.failedJobRetentionHours)}>{savedSettings.failedJobRetentionHours} hours</option>
+                    {/if}
                     <option value="1">1 hour</option>
                     <option value="24">1 day</option>
                     <option value="168">7 days</option>
@@ -930,7 +980,13 @@
             {/if}
             <h2>How far back each source has reached</h2>
           </div>
-          <p class="muted">“Requested from” is the target start. “Oldest reached” is the earliest point currently stored. This panel refreshes every three seconds.</p>
+          <p class="muted">“Requested from” is the target start. “Oldest reached” is the earliest point currently stored. This panel refreshes three seconds after each check.</p>
+          {#if syncError}
+            <p class="alert warning" role="status">Could not refresh synchronization progress. Retrying…</p>
+          {:else if !syncProgress}
+            <p role="status">Loading synchronization progress…</p>
+          {/if}
+          {#if syncProgress}
 
           <details
             class="failed-jobs"
@@ -1017,7 +1073,7 @@
           <div class="card-grid">
             <article class="card">
               <span class="label">Active / pending</span>
-              <strong class="stat">{activeJobs().length}</strong>
+              <strong class="stat">{activeJobs.length}</strong>
               <span>jobs</span>
             </article>
             <article class="card">
@@ -1030,9 +1086,9 @@
             </article>
           </div>
 
-          {#if activeJobs().length > 0}
+          {#if activeJobs.length > 0}
             <div class="sync-jobs">
-              {#each activeJobs() as job}
+              {#each activeJobs as job}
                 {@const coverage = coverageFor(job)}
                 <article class="card sync-job">
                   <div class="row">
@@ -1059,6 +1115,29 @@
             </div>
           {:else}
             <div class="alert mid">No synchronization jobs are currently running or queued. The tables below show the latest stored coverage.</div>
+          {/if}
+
+          {#if syncProgress.addresses?.length}
+            <details open use:persistAccordionState={{ key: 'settings:address-coverage', defaultOpen: true }}>
+              <summary>Address history ({syncProgress.addresses.length})</summary>
+              <div class="details-body table-wrap">
+                <table>
+                  <thead><tr><th>Address</th><th>Network</th><th>History</th><th>Sync</th><th>Oldest reached</th><th>Last successful check</th></tr></thead>
+                  <tbody>
+                    {#each syncProgress.addresses as address (address.id)}
+                      <tr>
+                        <td><a href="/addresses">{address.label}</a></td>
+                        <td>{address.network}</td>
+                        <td>{address.providerHistoryAvailable ? address.completeness : 'unavailable'}</td>
+                        <td>{address.workActive ? 'active / pending' : address.status === 'error' ? 'failed' : 'idle'}</td>
+                        <td>{formatDate(address.oldest)}</td>
+                        <td>{formatDate(address.lastSuccessfulSync)}{address.stale ? ' (stale)' : ''}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            </details>
           {/if}
 
           <details
@@ -1145,12 +1224,19 @@
               </table>
             </div>
           </details>
+          {/if}
         </section>
 
       {:else if blockId === 'storage'}
         <section class="panel">
           <p class="eyebrow">Storage diagnostics</p>
           <h2>Stored data</h2>
+          {#if storageError}
+            <p class="alert warning">Storage diagnostics could not be refreshed.</p>
+            <button type="button" on:click={loadStorage}>Retry storage diagnostics</button>
+          {:else if !storage}
+            <p role="status">Loading storage diagnostics…</p>
+          {/if}
           {#if storage}
             <div class="card-grid">
               <article class="card">
@@ -1294,14 +1380,22 @@
         <section class="panel">
           <p class="eyebrow">Provider diagnostics</p>
           <h2>Enablement, contribution, cooldown, and Kraken safety</h2>
+          {#if providersError}
+            <p class="alert warning">Provider diagnostics could not be refreshed.</p>
+            <button type="button" on:click={loadProviders}>Retry provider diagnostics</button>
+          {:else if !providers}
+            <p role="status">Loading provider diagnostics…</p>
+          {:else}
           <details use:persistAccordionState={{ key: 'settings:provider-state' }}>
             <summary>Inspect provider state</summary>
             <div class="details-body"><pre>{JSON.stringify(providers, null, 2)}</pre></div>
           </details>
+          {/if}
         </section>
       {/if}
     </ReorderableBlock>
   {/each}
+  {/if}
 </main>
 
 <style>

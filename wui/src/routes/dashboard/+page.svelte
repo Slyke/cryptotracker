@@ -6,6 +6,7 @@
   import DismissableNotice from '../../lib/components/DismissableNotice.svelte';
   import CurrencyValue from '../../lib/components/CurrencyValue.svelte';
   import { apiRequest, setDocumentPreferences } from '$lib/api';
+  import { addressNotice, type AddressProgress } from '$lib/address-progress';
   import { persistAccordionState } from '$lib/accordion-state';
   import { configuredCurrencies } from '$lib/currencies';
   import { dashboardMinimalMode } from '$lib/dashboard-display';
@@ -32,15 +33,14 @@
     name: string;
     enabled: boolean;
   }> = [];
-  let holdings: Array<{
-    currentValue: string | null;
-    currentValues: Record<string, string | null>;
-    pricedCoveragePercent: string;
-    completeness: string;
-    label: string;
-    assetId: string;
-    lastSuccessfulSync: string | null;
-  }> = [];
+  let addresses: AddressProgress[] = [];
+  let hasUnpricedAddresses = false;
+  let progressTimer: ReturnType<typeof setTimeout> | null = null;
+  let progressPending = false;
+  let progressError = false;
+  let destroyed = false;
+  let settingsReady = false;
+  let krakenReady = false;
   let kraken = {
     totalCurrentValue: '0',
     currency: 'CAD',
@@ -72,9 +72,9 @@
     dashboardGraphColumns: 2 as 1 | 2 | 3 | 4,
     dismissedNotices: [] as string[]
   };
-  let jobs: Array<{ status: string }> = [];
+  let activeJobCount: number | null = null;
   const defaultContentOrder = ['graphs', 'watchlist', 'kraken', 'diagnostics'];
-  let pageOrder = [...defaultContentOrder];
+  let pageOrder: string[] = [];
   let dashboardPageDefaults = [...defaultContentOrder];
   let activeCollapsedBlocks: string[] = [];
   let activeDashboardId = '';
@@ -91,9 +91,9 @@
   let cycleTimer: ReturnType<typeof setTimeout> | null = null;
   let nextCycleAt = 0;
   let lastMouseMovementAt = 0;
-  let addressValues = { CAD: '0' } as Record<string, string | null>;
-  let krakenValues = { CAD: '0' } as Record<string, string | null>;
-  let knownValues = { CAD: '0' } as Record<string, string | null>;
+  let addressValues: Record<string, string | null> = {};
+  let krakenValues: Record<string, string | null> = {};
+  let knownValues: Record<string, string | null> = {};
   let graphRangeEndMs = 0;
 
   const refreshIntervals = [
@@ -226,11 +226,61 @@
     void saveDashboardDisplay();
   };
 
+  const loadPortfolio = async (currencies: string[]) => {
+    const { current } = await apiRequest<{
+      current: {
+        values: Record<string, string | null>;
+        addressValues: Record<string, string | null>;
+        hasUnpricedAddresses: boolean;
+      };
+    }>({
+      url: `/api/portfolio/current?quoteCurrencies=${encodeURIComponent(currencies.join(','))}`
+    });
+    // Keep reserve quotes out of the display unless the user selected them.
+    knownValues = Object.fromEntries(currencies.map((currency) => [currency, current.values[currency] ?? null]));
+    addressValues = Object.fromEntries(currencies.map((currency) => [currency, current.addressValues[currency] ?? null]));
+    hasUnpricedAddresses = current.hasUnpricedAddresses;
+  };
+
+  const loadProgress = async () => {
+    if (progressPending || destroyed) return;
+    if (progressTimer) clearTimeout(progressTimer);
+    progressPending = true;
+    try {
+      const { progress } = await apiRequest<{
+        progress: { activeJobCount: number; addresses: AddressProgress[] };
+      }>({ url: '/api/sync/progress?summary=1' });
+      if (destroyed) return;
+      const completed = addresses.some((previous) => previous.completeness !== 'complete'
+        && progress.addresses.some((current) => current.id === previous.id && current.completeness === 'complete'));
+      activeJobCount = progress.activeJobCount;
+      addresses = progress.addresses;
+      progressError = false;
+      if (completed && !loading) {
+        void loadPortfolio(configuredCurrencies({
+          primaryCurrency: settings.primaryCurrency,
+          listedCurrencies: settings.tooltipCurrencies
+        })).catch(() => { error = 'Could not refresh portfolio values after the address import.'; });
+      }
+    } catch {
+      progressError = true;
+    } finally {
+      progressPending = false;
+      // Follow incomplete history even if full dashboard refresh is off.
+      const affected = addresses.filter(addressNotice);
+      if (!destroyed && (progressError || affected.length)) {
+        const delay = affected.some((item) => item.workActive) ? 10_000 : 60_000;
+        progressTimer = setTimeout(loadProgress, delay);
+      }
+    }
+  };
+
   const load = async () => {
     loading = true;
     error = '';
     try {
       const settingsPayload = await apiRequest<{ settings: typeof settings }>({ url: '/api/settings' });
+      if (destroyed) return;
       settings = settingsPayload.settings;
       settings.dashboards = normalizeDashboards({
         dashboards: settings.dashboards,
@@ -271,56 +321,10 @@
         listedCurrencies: settings.tooltipCurrencies ?? []
       });
       const currencyQuery = encodeURIComponent(currencies.join(','));
-      const [
-        watchlistPayload,
-        holdingsPayload,
-        krakenPayload,
-        currentPortfolioPayload,
-        providerPayload,
-        jobsPayload
-      ] = await Promise.all([
-        apiRequest<{ assets: typeof watchlist }>({ url: '/api/watchlist/assets' }),
-        apiRequest<{ holdings: typeof holdings }>({
-          url: `/api/addresses/holdings?quoteCurrency=${settings.primaryCurrency}&quoteCurrencies=${currencyQuery}`
-        }),
-        apiRequest<{ summary: typeof kraken }>({
-          url: `/api/kraken/summary?quoteCurrencies=${currencyQuery}`
-        }),
-        apiRequest<{
-          current: { values: Record<string, string | null> };
-        }>({
-          url: `/api/portfolio/current?quoteCurrencies=${currencyQuery}`
-        }),
-        apiRequest<{ providers: Record<string, unknown> }>({ url: '/api/providers/status' }),
-        apiRequest<{ progress: { jobs: typeof jobs } }>({ url: '/api/sync/progress' }),
-        cacheActivation
-      ]);
-      watchlist = watchlistPayload.assets;
-      holdings = holdingsPayload.holdings;
-      kraken = krakenPayload.summary;
-      addressValues = Object.fromEntries(currencies.map((currency) => {
-        const pricedValues = holdings
-          .map((holding) => holding.currentValues[currency])
-          .filter((value): value is string => value !== null);
-        return [
-          currency,
-          pricedValues.length === 0
-            ? null
-            : pricedValues.reduce((total, value) => total + Number(value), 0).toString()
-        ];
-      }));
-      krakenValues = Object.fromEntries(currencies.map((currency) => [
-        currency,
-        kraken.values[currency] ?? (
-          currency === kraken.currency ? kraken.totalCurrentValue : null
-        )
-      ]));
-      knownValues = Object.fromEntries(currencies.map((currency) => [
-        currency,
-        currentPortfolioPayload.current.values[currency] ?? null
-      ]));
-      providers = providerPayload.providers;
-      jobs = jobsPayload.progress.jobs;
+      void loadProgress();
+      void apiRequest<{ providers: Record<string, unknown> }>({ url: '/api/providers/status' })
+        .then((payload) => { providers = payload.providers; })
+        .catch(() => { providers = { error: 'Provider status unavailable.' }; });
       const summaryBlockIds = currencies.map((currency) => `summary:${currency}`);
       dashboardPageDefaults = [...summaryBlockIds, ...defaultContentOrder];
       const requestedDashboard = dashboardNumberFromSearch({
@@ -360,9 +364,30 @@
         : 60;
       scheduleRefresh();
       resetCycle();
-      graphRangeEndMs = Date.now();
       settings = { ...settings };
+      settingsReady = true;
       setDocumentPreferences(settings);
+
+      // Only charts need to wait for their Redis plans. A slow or failed
+      // request for one card should leave the other cards usable.
+      const results = await Promise.allSettled([
+        cacheActivation.then(() => { graphRangeEndMs = Date.now(); }),
+        apiRequest<{ assets: typeof watchlist }>({ url: '/api/watchlist/assets' })
+          .then((payload) => { watchlist = payload.assets; }),
+        apiRequest<{ summary: typeof kraken }>({
+          url: `/api/kraken/summary?quoteCurrencies=${currencyQuery}`
+        }).then(({ summary }) => {
+          kraken = summary;
+          krakenReady = true;
+          krakenValues = Object.fromEntries(currencies.map((currency) => [
+            currency,
+            kraken.values[currency] ?? (currency === kraken.currency ? kraken.totalCurrentValue : null)
+          ]));
+        }),
+        loadPortfolio(currencies)
+      ]);
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed) throw failed.reason;
     } catch (caught) {
       error = caught instanceof Error ? caught.message : 'Dashboard load failed.';
     } finally {
@@ -372,23 +397,11 @@
 
   let enabledAssets: typeof watchlist = [];
   let onlyBitcoinEnabled = false;
-  let hasPartialHoldings = false;
-  let hasUnpricedHoldings = false;
-  let activeJobCount = 0;
-
   $: enabledAssets = watchlist.filter((asset) => asset.enabled);
   $: onlyBitcoinEnabled = enabledAssets.length === 1
     && enabledAssets[0]?.canonicalId === 'bitcoin';
-  $: hasPartialHoldings = holdings.some((holding) => holding.completeness !== 'complete');
-  $: hasUnpricedHoldings = holdings.some((holding) => Number(holding.pricedCoveragePercent) < 100)
-    || Number(kraken.pricedValueCoveragePercent) < 100;
-  $: activeJobCount = jobs.filter((job) => ['queued', 'running', 'retry'].includes(job.status)).length;
-
-  const partialDescription = () => {
-    const affected = holdings.filter((holding) => holding.completeness !== 'complete');
-    const labels = [...new Set(affected.map((holding) => holding.label))];
-    return `Partial address history: ${labels.join(', ') || `${affected.length} holding rows`}. Settings → Synchronization shows active work and the oldest point reached.`;
-  };
+  $: hasUnpricedHoldings = hasUnpricedAddresses
+    || (krakenReady && Number(kraken.pricedValueCoveragePercent) < 100);
 
   const itemForId = (id: string) => settings.savedGraphs.find((item) => item.id === id) ?? null;
   const saveDashboards = async () => {
@@ -628,6 +641,8 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
+    if (progressTimer) clearTimeout(progressTimer);
     if (refreshTimer) clearInterval(refreshTimer);
     if (cycleTimer) clearTimeout(cycleTimer);
     dashboardMinimalMode.set(false);
@@ -639,6 +654,7 @@
 <main class="page" class:minimal={minimalMode}>
   <header class="dashboard-title-row" data-dashboard-top-controls>
     <h1>{strings['cryptotracker-dashboard-title']}</h1>
+    {#if settingsReady}
     <div class="dashboard-refresh">
       <nav class="dashboard-switcher" aria-label="Dashboards">
         {#each settings.dashboards as dashboard, dashboardIndex (dashboard.id)}
@@ -718,14 +734,27 @@
         </div>
       {/if}
     </div>
+    {/if}
   </header>
 
   {#if error}
     <div class="alert danger" role="alert">{error}</div>
   {/if}
-  {#if hasPartialHoldings}
-    <div class="alert warning">{partialDescription()}</div>
+  {#if progressError}
+    <div class="alert warning" role="status">Could not refresh synchronization status. Retrying…</div>
   {/if}
+  {#each addresses as address (address.id)}
+    {@const notice = addressNotice(address)}
+    {@const noticeId = `dashboard-address-${address.id}-${address.status}`}
+    {#if notice}
+      <DismissableNotice
+        {noticeId}
+        tone="warning"
+        dismissed={settings.dismissedNotices.includes(noticeId)}
+        on:dismiss={dismissNotice}
+      >{notice} <a href="/addresses">Check address history or refresh</a>.</DismissableNotice>
+    {/if}
+  {/each}
   {#if hasUnpricedHoldings}
     <DismissableNotice
       noticeId="dashboard-unpriced-holdings"
@@ -971,8 +1000,8 @@
     <div class="card-grid diagnostics-summary">
       <article class="card">
         <span class="label">Synchronization</span>
-        <strong class="stat">{activeJobCount}</strong>
-        <span class="badge {activeJobCount > 0 ? 'start' : 'mid'}">active / pending jobs</span>
+        <strong class="stat">{activeJobCount ?? '—'}</strong>
+        <span class="badge {(activeJobCount ?? 0) > 0 ? 'start' : 'mid'}">active / pending jobs</span>
       </article>
     </div>
     <details use:persistAccordionState={{ key: 'dashboard:row-layout-help' }}>

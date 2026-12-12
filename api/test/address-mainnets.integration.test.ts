@@ -332,6 +332,53 @@ describe('enabled address mainnets', () => {
     }
   });
 
+  it('refreshes totals on an empty final page and keeps complete history when a check ages', async () => {
+    const { db, runtime } = await openMigratedTestDatabase();
+    let sync!: JobHandler;
+    const jobs = {
+      register: ({ handler }: { handler: JobHandler }) => { sync = handler; },
+      enqueue: vi.fn(),
+      shouldCaptureGraphDataChanges: async () => true
+    } as unknown as JobQueue;
+    const adapter = {
+      network: 'bitcoin',
+      fetchHistory: async () => ({
+        transactions: [], events: [], warnings: [], providerBoundary: {},
+        cursor: { backfillComplete: true }, completeness: 'complete'
+      })
+    } as ChainAdapter;
+    const addresses = new AddressService(db, runtime, new Map([['bitcoin', adapter]]), jobs);
+    try {
+      const { id } = await addresses.add({
+        network: 'bitcoin', label: 'BTC Main', enabled: true,
+        address: '1BoatSLRHtKNngkdXEeobR76b53LETtpyT', assets: []
+      });
+      await db.run({
+        sql: "UPDATE address_sync_state SET status = 'partial', oldest_reconstructed_at_ms = 1000 WHERE address_id = ?",
+        parameters: [id]
+      });
+      expect(await addresses.progress()).toMatchObject([{ status: 'partial', workActive: false }]);
+      addresses.registerJobs();
+      const outcome = await sync({
+        job: { payload_json: JSON.stringify({ addressId: id }) } as JobRecord,
+        updateProgress: async () => undefined
+      });
+      expect(outcome).toMatchObject({ graphDataChanges: [{ domain: 'addresses', assetIds: ['bitcoin'] }] });
+      expect(await addresses.progress()).toMatchObject([{
+        status: 'complete', stale: false, oldest: '1970-01-01T00:00:01.000Z'
+      }]);
+      await db.run({ sql: 'UPDATE address_sync_state SET last_success_at_ms = 1000 WHERE address_id = ?', parameters: [id] });
+      expect(await addresses.progress()).toMatchObject([{ status: 'stale', completeness: 'complete', stale: true }]);
+      expect(await addresses.holdings({ quoteCurrency: 'CAD' })).toMatchObject([{
+        quantity: '0', balanceObserved: true, completeness: 'complete', stale: true
+      }]);
+      await addresses.patch({ id, enabled: false });
+      expect(await addresses.progress()).toEqual([]);
+    } finally {
+      await db.close();
+    }
+  });
+
   it('updates a UTXO event in place when it confirms and excludes it while pending', async () => {
     const { db, runtime } = await openMigratedTestDatabase();
     const now = Date.now();

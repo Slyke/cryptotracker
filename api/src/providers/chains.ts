@@ -138,7 +138,11 @@ const createBitcoinAdapter = ({
         client.text({ path: '/blocks/tip/height' })
       ]);
       const data = [...new Map([...latest, ...older].map((transaction) => [transaction.txid, transaction])).values()];
-      const backfillPage = lastSeenTxid && !backfillComplete ? older : latest;
+      // Esplora's first page also contains mempool entries. Only confirmed
+      // transactions count toward its 25-row chain page or make valid cursors.
+      const backfillPage = (lastSeenTxid && !backfillComplete ? older : latest)
+        .filter((transaction) => transaction.status.confirmed);
+      const reachedOldest = backfillComplete || backfillPage.length < 25;
       const tipHeight = Number(tipHeightText);
       const ordered = data.slice().reverse();
       const transactions: ChainTransactionRecord[] = [];
@@ -192,14 +196,14 @@ const createBitcoinAdapter = ({
         events,
         cursor: {
           lastSeenTxid: backfillPage.at(-1)?.txid ?? lastSeenTxid,
-          backfillComplete: backfillComplete || backfillPage.length < 25
+          backfillComplete: reachedOldest
         },
-        completeness: backfillComplete || backfillPage.length < 25 ? 'complete' : 'partial',
+        completeness: reachedOldest ? 'complete' : 'partial',
         providerBoundary: {
           latestPageSize: latest.length,
           backfillPageSize: backfillPage.length,
           tipHeight,
-          reachedOldest: backfillComplete || backfillPage.length < 25
+          reachedOldest
         },
         warnings: []
       };

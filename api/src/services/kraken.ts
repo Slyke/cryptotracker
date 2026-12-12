@@ -19,7 +19,9 @@ import type { KrakenReadOnlyClient } from '../providers/kraken.js';
 import { createId } from '../utils/ids.js';
 import {
   chartDenominationsAt,
-  enabledChartDenominations
+  enabledChartDenominations,
+  historicalPriceRows,
+  type HistoricalPriceRow
 } from './chart-values.js';
 import { krakenEvents } from './event-markers.js';
 
@@ -45,6 +47,102 @@ export interface KrakenClientContract {
   }): Promise<T>;
   status(): Record<string, unknown>;
 }
+
+interface SnapshotBalance {
+  captured_at_ms: number | string;
+  asset_raw: string;
+  canonical_asset_id: string | null;
+  quantity: string;
+  value_amount: string | null;
+  priced: number | string;
+}
+
+const priceSnapshotBalances = (
+  balances: SnapshotBalance[],
+  currency: string,
+  resolvedQuoteCurrencies: string[],
+  quoteAt: (input: { assetId: string; quoteCurrency: string; timestampMs: number }) => string | null
+) => {
+  const rawLabels = new Map<string, string>();
+  const valuesByAsset = new Map<string, Map<number, {
+    quantity: Decimal;
+    value: Decimal;
+    priced: boolean;
+    unpriced: boolean;
+  }>>();
+  for (const balance of balances) {
+    // Normalize from Kraken's raw code on every read. This repairs historical rows
+    // written before suffix/alias mappings were complete without rewriting evidence.
+    const assetId = canonicalKrakenAsset({ raw: balance.asset_raw });
+    rawLabels.set(assetId, balance.asset_raw);
+    const timestampMs = Number(balance.captured_at_ms);
+    const values = valuesByAsset.get(assetId) ?? new Map();
+    const current = values.get(timestampMs) ?? {
+      quantity: new Decimal(0),
+      value: new Decimal(0),
+      priced: false,
+      unpriced: false
+    };
+    current.quantity = current.quantity.plus(balance.quantity);
+    if (Boolean(Number(balance.priced)) && balance.value_amount !== null) {
+      current.value = current.value.plus(balance.value_amount);
+      current.priced = true;
+    } else {
+      current.unpriced = true;
+    }
+    values.set(timestampMs, current);
+    valuesByAsset.set(assetId, values);
+  }
+  const assetQuotes = ({
+    assetId,
+    timestampMs,
+    value
+  }: {
+    assetId: string;
+    timestampMs: number;
+    value: {
+      quantity: Decimal;
+      value: Decimal;
+      priced: boolean;
+    };
+  }) => Object.fromEntries(resolvedQuoteCurrencies.map((quoteCurrency) => {
+    const price = quoteAt({ assetId, quoteCurrency, timestampMs });
+    return [
+      quoteCurrency,
+      price !== null
+        ? value.quantity.times(price).toString()
+        : quoteCurrency === currency && value.priced
+          ? value.value.toString()
+          : null
+    ];
+  }));
+  const totalQuotesByTimestamp = new Map<number, Map<string, Decimal>>();
+  const totalQuantitiesByTimestamp = new Map<number, Map<string, Decimal>>();
+  for (const [assetId, values] of valuesByAsset) {
+    for (const [timestampMs, value] of values) {
+      const totals = totalQuotesByTimestamp.get(timestampMs) ?? new Map<string, Decimal>();
+      for (const [quoteCurrency, quoteValue] of Object.entries(assetQuotes({
+        assetId,
+        timestampMs,
+        value
+      }))) {
+        if (quoteValue === null) continue;
+        totals.set(
+          quoteCurrency,
+          (totals.get(quoteCurrency) ?? new Decimal(0)).plus(quoteValue)
+        );
+      }
+      totalQuotesByTimestamp.set(timestampMs, totals);
+      const quantities = totalQuantitiesByTimestamp.get(timestampMs) ?? new Map<string, Decimal>();
+      quantities.set(
+        assetId,
+        (quantities.get(assetId) ?? new Decimal(0)).plus(value.quantity)
+      );
+      totalQuantitiesByTimestamp.set(timestampMs, quantities);
+    }
+  }
+  return { rawLabels, valuesByAsset, assetQuotes, totalQuotesByTimestamp, totalQuantitiesByTimestamp };
+};
 
 const nestedValue = ({
   value,
@@ -1530,56 +1628,15 @@ export class KrakenService {
     toMs: number;
     queryGranularitySeconds?: number;
   }) {
-    type HistoricalQuoteRow = {
-      provider: string;
-      canonical_asset_id: string;
-      quote_currency: string;
-      bucket_start_ms: number | string;
-      granularity_seconds: number | string;
-      close_value: string;
-      data_kind: 'native' | 'derived';
-    };
     const normalizedAssetIds = [...new Set(assetIds.filter(Boolean))];
     const normalizedCurrencies = [...new Set(
       quoteCurrencies.map((currency) => currency.toUpperCase())
         .filter((currency) => /^[A-Z]{3}$/.test(currency))
     )];
-    const rows = normalizedAssetIds.length === 0 || normalizedCurrencies.length === 0
-      ? []
-      : await this.db.query<HistoricalQuoteRow>({
-          sql: `
-            WITH ranked_points AS (
-              SELECT provider, canonical_asset_id, quote_currency,
-                     bucket_start_ms, granularity_seconds, close_value,
-                     data_kind,
-                     ROW_NUMBER() OVER (
-                       PARTITION BY provider, canonical_asset_id, quote_currency,
-                                    CAST(bucket_start_ms / ? AS INTEGER)
-                       ORDER BY bucket_start_ms DESC,
-                                granularity_seconds ASC,
-                                CASE WHEN data_kind = 'native' THEN 0 ELSE 1 END
-                     ) AS bucket_rank
-              FROM market_points
-              WHERE canonical_asset_id IN (${normalizedAssetIds.map(() => '?').join(', ')})
-                AND quote_currency IN (${normalizedCurrencies.map(() => '?').join(', ')})
-                AND bucket_start_ms >= ?
-                AND bucket_start_ms <= ?
-            )
-            SELECT provider, canonical_asset_id, quote_currency, bucket_start_ms,
-                   granularity_seconds, close_value, data_kind
-            FROM ranked_points
-            WHERE bucket_rank = 1
-            ORDER BY canonical_asset_id, quote_currency, bucket_start_ms,
-                     granularity_seconds, provider, data_kind DESC
-          `,
-          parameters: [
-            Math.max(1, Math.floor(queryGranularitySeconds ?? 300)) * 1_000,
-            ...normalizedAssetIds,
-            ...normalizedCurrencies,
-            Math.max(0, fromMs - 7 * 24 * 60 * 60_000),
-            toMs
-          ]
-        });
+    const rows = await historicalPriceRows({
+      db: this.db, assetIds: normalizedAssetIds, quoteCurrencies: normalizedCurrencies,
+      fromMs, toMs, queryGranularitySeconds
+    });
     const byPair = Map.groupBy(
       rows,
       (row) => `${row.canonical_asset_id}:${row.quote_currency.toUpperCase()}`
@@ -1634,7 +1691,7 @@ export class KrakenService {
       ) {
         last += 1;
       }
-      const byProvider = new Map<string, HistoricalQuoteRow>();
+      const byProvider = new Map<string, HistoricalPriceRow>();
       for (const row of candidates.slice(first, last + 1)) {
         const existing = byProvider.get(row.provider);
         if (
@@ -2880,42 +2937,21 @@ export class KrakenService {
   }: {
     quoteCurrencies?: string[];
   } = {}) {
-    const primaryCurrency = await this.primaryCurrency();
-    const snapshot = await this.db.one<{
-      captured_at_ms: number | string;
-      total_value_currency: string | null;
-      total_value: string | null;
-      price_coverage: string;
-    }>({
-      sql: 'SELECT * FROM kraken_snapshots ORDER BY captured_at_ms DESC LIMIT 1'
-    });
-    const [spot, earn, snapshotEarn, margin, coverage] = await Promise.all([
-      this.db.one<{ count: number | string }>({
-        sql: `
-          SELECT COUNT(*) AS count FROM kraken_snapshot_balances
-          WHERE category = 'spot'
-            AND snapshot_id = (SELECT id FROM kraken_snapshots ORDER BY captured_at_ms DESC LIMIT 1)
-        `
-      }),
-      this.db.one<{ count: number | string }>({ sql: 'SELECT COUNT(*) AS count FROM kraken_earn_allocations WHERE quantity != \'0\'' }),
-      this.db.one<{ count: number | string }>({
-        sql: `
-          SELECT COUNT(*) AS count FROM kraken_snapshot_balances
-          WHERE category = 'earn' AND quantity != '0'
-            AND snapshot_id = (SELECT id FROM kraken_snapshots ORDER BY captured_at_ms DESC LIMIT 1)
-        `
-      }),
-      this.db.one<{ count: number | string }>({ sql: 'SELECT COUNT(*) AS count FROM kraken_margin_positions WHERE status = \'open\'' }),
+    const [primaryCurrency, snapshot, sections] = await Promise.all([
+      this.primaryCurrency(),
       this.db.one<{
-        priced_count: number | string;
-        total_count: number | string;
+        id: string;
+        captured_at_ms: number | string;
+        total_value_currency: string | null;
+        total_value: string | null;
+        price_coverage: string;
       }>({
+        sql: 'SELECT * FROM kraken_snapshots ORDER BY captured_at_ms DESC LIMIT 1'
+      }),
+      this.db.one<{ earn: number | boolean; margin: number | boolean }>({
         sql: `
-          SELECT
-            COALESCE(SUM(CASE WHEN priced = 1 AND quantity != '0' THEN 1 ELSE 0 END), 0) AS priced_count,
-            COALESCE(SUM(CASE WHEN quantity != '0' THEN 1 ELSE 0 END), 0) AS total_count
-          FROM kraken_snapshot_balances
-          WHERE snapshot_id = (SELECT id FROM kraken_snapshots ORDER BY captured_at_ms DESC LIMIT 1)
+          SELECT EXISTS (SELECT 1 FROM kraken_earn_allocations WHERE quantity != '0') AS earn,
+                 EXISTS (SELECT 1 FROM kraken_margin_positions WHERE status = 'open') AS margin
         `
       })
     ]);
@@ -2923,19 +2959,30 @@ export class KrakenService {
       primaryCurrency,
       ...(quoteCurrencies ?? await this.configuredTooltipCurrencies())
     ].map((item) => item.toUpperCase()))];
-    const summarySeries = snapshot
-      ? await this.series({
-          fromMs: Number(snapshot.captured_at_ms),
-          toMs: Number(snapshot.captured_at_ms),
-          quoteCurrencies: summaryCurrencies
-        })
-      : null;
-    const latestTotal = summarySeries?.series
-      .find((item) => item.id === 'kraken-total')
-      ?.points.at(-1);
+    const balances = snapshot ? await this.db.query<SnapshotBalance & { category: string }>({
+      sql: `
+        SELECT snapshot.captured_at_ms, balance.asset_raw, balance.canonical_asset_id,
+               balance.category, balance.quantity, balance.value_amount, balance.priced
+        FROM kraken_snapshot_balances AS balance
+        JOIN kraken_snapshots AS snapshot ON snapshot.id = balance.snapshot_id
+        WHERE balance.snapshot_id = ?
+        ORDER BY balance.canonical_asset_id, balance.asset_raw
+      `,
+      parameters: [snapshot.id]
+    }) : [];
+    const timestampMs = Number(snapshot?.captured_at_ms ?? 0);
+    const quoteAt = await this.historicalQuoteLookup({
+      assetIds: balances.map((balance) => canonicalKrakenAsset({ raw: balance.asset_raw })),
+      quoteCurrencies: summaryCurrencies,
+      fromMs: timestampMs,
+      toMs: timestampMs
+    });
+    const { totalQuotesByTimestamp } = priceSnapshotBalances(balances, primaryCurrency, summaryCurrencies, quoteAt);
+    const totals = totalQuotesByTimestamp.get(timestampMs);
+    const nonzero = balances.filter((balance) => balance.quantity !== '0');
     const values = Object.fromEntries(summaryCurrencies.map((currency) => [
       currency,
-      latestTotal?.quotes?.[currency]
+      totals?.get(currency)?.toString()
         ?? (currency === snapshot?.total_value_currency ? snapshot.total_value : null)
     ]));
     const stale = snapshot
@@ -2948,14 +2995,14 @@ export class KrakenService {
       currency: primaryCurrency,
       values,
       pricedValueCoveragePercent: snapshot?.price_coverage ?? '0',
-      pricedAssetCount: Number(coverage?.priced_count ?? 0),
-      totalAssetCount: Number(coverage?.total_count ?? 0),
+      pricedAssetCount: nonzero.filter((balance) => Number(balance.priced) === 1).length,
+      totalAssetCount: nonzero.length,
       latestSuccessfulSync: snapshot ? new Date(Number(snapshot.captured_at_ms)).toISOString() : null,
       stale,
       sections: {
-        spot: Number(spot?.count ?? 0) > 0,
-        earn: Number(earn?.count ?? 0) > 0 || Number(snapshotEarn?.count ?? 0) > 0,
-        margin: Number(margin?.count ?? 0) > 0,
+        spot: balances.some((balance) => balance.category === 'spot'),
+        earn: Boolean(sections?.earn) || nonzero.some((balance) => balance.category === 'earn'),
+        margin: Boolean(sections?.margin),
         futures: false
       }
     };
@@ -3316,14 +3363,7 @@ export class KrakenService {
       `,
       parameters: [bucketMs, effectiveFromMs, toMs]
     });
-    const balances = await this.db.query<{
-      captured_at_ms: number | string;
-      asset_raw: string;
-      canonical_asset_id: string | null;
-      quantity: string;
-      value_amount: string | null;
-      priced: number | string;
-    }>({
+    const balances = await this.db.query<SnapshotBalance>({
       sql: `
         WITH ranked_snapshots AS (
           SELECT id, captured_at_ms,
@@ -3385,59 +3425,8 @@ export class KrakenService {
       toMs,
       queryGranularitySeconds: resolvedGranularitySeconds
     });
-    const rawLabels = new Map<string, string>();
-    const valuesByAsset = new Map<string, Map<number, {
-      quantity: Decimal;
-      value: Decimal;
-      priced: boolean;
-      unpriced: boolean;
-    }>>();
-    for (const balance of balances) {
-      // Normalize from Kraken's raw code on every read. This repairs historical rows
-      // written before suffix/alias mappings were complete without rewriting evidence.
-      const assetId = canonicalKrakenAsset({ raw: balance.asset_raw });
-      rawLabels.set(assetId, balance.asset_raw);
-      const timestampMs = Number(balance.captured_at_ms);
-      const values = valuesByAsset.get(assetId) ?? new Map();
-      const current = values.get(timestampMs) ?? {
-        quantity: new Decimal(0),
-        value: new Decimal(0),
-        priced: false,
-        unpriced: false
-      };
-      current.quantity = current.quantity.plus(balance.quantity);
-      if (Boolean(Number(balance.priced)) && balance.value_amount !== null) {
-        current.value = current.value.plus(balance.value_amount);
-        current.priced = true;
-      } else {
-        current.unpriced = true;
-      }
-      values.set(timestampMs, current);
-      valuesByAsset.set(assetId, values);
-    }
-    const assetQuotes = ({
-      assetId,
-      timestampMs,
-      value
-    }: {
-      assetId: string;
-      timestampMs: number;
-      value: {
-        quantity: Decimal;
-        value: Decimal;
-        priced: boolean;
-      };
-    }) => Object.fromEntries(resolvedQuoteCurrencies.map((quoteCurrency) => {
-      const price = quoteAt({ assetId, quoteCurrency, timestampMs });
-      return [
-        quoteCurrency,
-        price !== null
-          ? value.quantity.times(price).toString()
-          : quoteCurrency === currency && value.priced
-            ? value.value.toString()
-            : null
-      ];
-    }));
+    const { rawLabels, valuesByAsset, assetQuotes, totalQuotesByTimestamp, totalQuantitiesByTimestamp } =
+      priceSnapshotBalances(balances, currency, resolvedQuoteCurrencies, quoteAt);
     const denominationsAt = ({
       quoteValues,
       timestampMs
@@ -3451,31 +3440,6 @@ export class KrakenService {
       timestampMs,
       priceAt: quoteAt
     });
-    const totalQuotesByTimestamp = new Map<number, Map<string, Decimal>>();
-    const totalQuantitiesByTimestamp = new Map<number, Map<string, Decimal>>();
-    for (const [assetId, values] of valuesByAsset) {
-      for (const [timestampMs, value] of values) {
-        const totals = totalQuotesByTimestamp.get(timestampMs) ?? new Map<string, Decimal>();
-        for (const [quoteCurrency, quoteValue] of Object.entries(assetQuotes({
-          assetId,
-          timestampMs,
-          value
-        }))) {
-          if (quoteValue === null) continue;
-          totals.set(
-            quoteCurrency,
-            (totals.get(quoteCurrency) ?? new Decimal(0)).plus(quoteValue)
-          );
-        }
-        totalQuotesByTimestamp.set(timestampMs, totals);
-        const quantities = totalQuantitiesByTimestamp.get(timestampMs) ?? new Map<string, Decimal>();
-        quantities.set(
-          assetId,
-          (quantities.get(assetId) ?? new Decimal(0)).plus(value.quantity)
-        );
-        totalQuantitiesByTimestamp.set(timestampMs, quantities);
-      }
-    }
     const events = await krakenEvents({
       db: this.db,
       fromMs: effectiveFromMs,

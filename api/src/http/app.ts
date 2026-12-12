@@ -36,6 +36,7 @@ import type { PortfolioService } from '../services/portfolio.js';
 import type { RetentionService } from '../services/retention.js';
 import type { SettingsService, UserSettings } from '../services/settings.js';
 import type { TransferService } from '../services/transfers.js';
+import { SingleFlight } from '../utils/single-flight.js';
 import { loadHttpsCertificates } from './certificates.js';
 
 export interface AppContext {
@@ -644,9 +645,19 @@ const registerRoutes = ({
   app.get('/api/providers/status', asyncRoute(async (_req, res) => {
     res.json({ ok: true, providers: await context.diagnostics.providers() });
   }));
+  const diagnosticReads = new SingleFlight();
   app.get('/api/sync/progress', asyncRoute(async (req, res) => {
+    if (req.query.summary === '1') {
+      const progress = await diagnosticReads.run({
+        key: 'sync-summary',
+        load: () => context.diagnostics.syncSummary()
+      });
+      res.json({ ok: true, progress });
+      return;
+    }
     const query = parse({
       schema: z.object({
+        activeOnly: z.enum(['0', '1']).default('0').transform((value) => value === '1'),
         failedQuery: z.string().max(200).default(''),
         failedType: z.string().max(100).default(''),
         failedPage: z.coerce.number().int().positive().default(1),
@@ -666,12 +677,16 @@ const registerRoutes = ({
         loggerKey: 'SYNC_PROGRESS_SLOW',
         label: 'Synchronization progress request',
         context: { method: req.method, path: req.path, correlationId: req.correlationId },
-        task: () => context.diagnostics.syncProgress(query)
+        task: () => diagnosticReads.run({
+          key: JSON.stringify(query),
+          load: () => context.diagnostics.syncProgress(query)
+        })
       })
     });
   }));
   app.get('/api/diagnostics/storage', asyncRoute(async (_req, res) => {
-    res.json({ ok: true, storage: await context.diagnostics.storage() });
+    const storage = await diagnosticReads.run({ key: 'storage', load: () => context.diagnostics.storage() });
+    res.json({ ok: true, storage });
   }));
   app.get('/api/jobs', asyncRoute(async (req, res) => {
     const limit = z.coerce.number().int().min(1).max(500).catch(100).parse(req.query.limit);
@@ -795,6 +810,7 @@ const registerRoutes = ({
       value: req.body
     });
     const settings = await context.settings.patch({ changes: input });
+    await context.summaryCache.invalidate(['portfolio', 'kraken']);
     res.json({ ok: true, settings });
   }));
   app.get('/api/market/series', asyncRoute(async (req, res) => {
@@ -1301,6 +1317,7 @@ const registerRoutes = ({
       archiveBytes: backupBytes(req),
       domains
     });
+    await context.summaryCache.invalidate(['portfolio', 'kraken']);
     await auditMutation({
       context,
       req,

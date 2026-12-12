@@ -48,6 +48,8 @@
 
   onMount(async () => {
     if (!await bootstrapSession()) return;
+    // These pages load and apply the full settings as part of their own startup.
+    if (['/dashboard', '/settings'].includes($page.url.pathname)) return;
     try {
       const payload = await apiRequest<{
         settings: DocumentPreferences;

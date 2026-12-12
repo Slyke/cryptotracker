@@ -130,7 +130,7 @@ export class GraphCacheService {
     }
   }
 
-  async readyClient() {
+  async readyClient(): Promise<RedisClient | null> {
     if (!this.enabled) return null;
     if (!this.client?.isReady) await this.initialize();
     return this.client?.isReady ? this.client : null;
@@ -234,7 +234,10 @@ export class GraphCacheService {
       return JSON.stringify({ ok: true, data: await load() });
     }
     try {
-      const registeredRaw = await client.hGet(this.key('plans'), plan.id);
+      const [registeredRaw, cached] = await Promise.all([
+        client.hGet(this.key('plans'), plan.id),
+        client.get(this.resultKey(plan))
+      ]);
       if (!registeredRaw) {
         logMiss('plan_not_registered', 'postgresql_fallback');
         return JSON.stringify({ ok: true, data: await load() });
@@ -244,11 +247,7 @@ export class GraphCacheService {
         logMiss('plan_changed', 'postgresql_fallback');
         return JSON.stringify({ ok: true, data: await load() });
       }
-      const cached = await client.get(this.resultKey(plan));
-      if (cached !== null) {
-        await client.hSet(this.key('plans'), plan.id, JSON.stringify(this.normalizePlan(plan)));
-        return cached;
-      }
+      if (cached !== null) return cached;
       logMiss('result_not_found', 'materialize_or_await');
       // Share a fill running in this process, even when it takes over ten seconds.
       const materialized = await (this.fills.get(this.resultKey(plan))
@@ -405,9 +404,13 @@ export class GraphCacheService {
       for (;;) {
         const plan = pending.shift();
         if (!plan) return;
-        const existing = await client.get(this.resultKey(plan));
-        const refreshToken = await client.get(this.refreshKey(plan));
-        if (refreshToken !== null || existing === null) await this.materialize({ client, plan });
+        // Chart bodies can be large. Warming every saved dashboard should
+        // check for a hit without transferring every body back from Redis.
+        const [exists, refreshToken] = await Promise.all([
+          client.exists(this.resultKey(plan)),
+          client.get(this.refreshKey(plan))
+        ]);
+        if (refreshToken !== null || !exists) await this.materialize({ client, plan });
       }
     };
     await Promise.all([worker(), worker()]);
@@ -446,10 +449,15 @@ export class GraphCacheService {
         const plan = pending.shift();
         if (!plan) return;
         // Keep the last successful result available until materialize replaces it.
-        await client.setEx(this.refreshKey(plan), this.redisConfig.resultTtlSeconds, randomUUID());
+        const refreshKey = this.refreshKey(plan);
+        const token = randomUUID();
+        await client.setEx(refreshKey, this.redisConfig.resultTtlSeconds, token);
         for (let attempt = 0; attempt < 60; attempt += 1) {
           const pendingFill = this.fills.get(this.resultKey(plan));
           if (pendingFill) await pendingFill.catch(() => null);
+          // Multiple jobs can finish during one slow fill. Only the newest
+          // outstanding token needs to start another query.
+          if (await client.get(refreshKey) !== token) break;
           if (await this.materialize({ client, plan }) !== null) break;
           await pause(500);
         }

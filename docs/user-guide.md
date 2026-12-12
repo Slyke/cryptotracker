@@ -27,9 +27,11 @@ for every configured display currency. Each section contains:
 
 Unpriced balances are excluded from known-value subtotals rather than treated as zero. Focusing a
 currency value opens a selectable popup containing the primary and configured display currencies.
-The small currency code remains on the same line as each value. Partial address history and unpriced
-holdings produce visible warnings. The active synchronization-job count is part of Upstream
-diagnostics.
+The tracked-address card uses the same enabled balances and prices as the known portfolio.
+An observed balance can be included while transaction history is still incomplete. The Dashboard
+distinguishes missing history from an overdue check, a failed refresh, or an unavailable provider.
+It rechecks outstanding notices even when automatic refresh is off. Dismiss applies to the specific
+address and status. You can restore dismissed notices in Settings.
 
 Dashboard automatic refresh is off by default. It can be enabled at 30 seconds, 1, 2, 5, 10, or 30
 minutes, or 1 hour. The enabled state and interval are saved in database-backed preferences. This
@@ -278,12 +280,15 @@ Provider polling can be set from five minutes to one week for CoinGecko, Coinbas
 market data, tracked addresses, the Kraken account/Earn state, and the catalog. Changes take effect
 on the next scheduler check. Dashboard refresh is a separate display preference.
 
-Synchronization refreshes every three seconds and shows:
+The form becomes editable when saved preferences arrive. Saving sends only the fields you changed.
+Storage and provider diagnostics load separately. While expanded, Synchronization checks for
+updates three seconds after each response and shows the following information.
 
 - searchable, type-filtered failed jobs with 10/20/50/100-row pagination;
 - active/queued/retrying work, progress, requested range, processed range, and possibly-stalled
   state after ten minutes without an update;
 - searchable market coverage filtered by provider or completeness;
+- history coverage, active work, oldest reconstructed transaction and last successful check for each enabled address;
 - Kraken endpoint import coverage.
 
 Chart granularity is a requested detail level rather than a promise that every historical interval

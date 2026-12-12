@@ -413,7 +413,10 @@ describe('HTTP ingress', () => {
       summaryCache,
       portfolio: { current: rawCurrent },
       kraken: { summary: rawSummary },
-      diagnostics: { syncProgress }
+      diagnostics: {
+        syncProgress,
+        syncSummary: async () => ({ activeJobCount: 42, addresses: [] })
+      }
     } as unknown as AppContext;
     const { server } = createHttpServer({ context });
     const baseUrl = await listen(server);
@@ -456,6 +459,9 @@ describe('HTTP ingress', () => {
       }
       expect(rawCurrent).not.toHaveBeenCalled();
       expect(rawSummary).not.toHaveBeenCalled();
+      const compact = await fetch(`${baseUrl}/api/sync/progress?summary=1`, { headers: { cookie } });
+      expect(await compact.json()).toEqual({ ok: true, progress: { activeJobCount: 42, addresses: [] } });
+      expect(syncProgress).not.toHaveBeenCalled();
       const warn = vi.spyOn(logger, 'warn');
       runtime.config.logging.slowOperationThresholdMs = 5;
       const progressResponse = await fetch(`${baseUrl}/api/sync/progress`, { headers: { cookie } });
@@ -464,7 +470,7 @@ describe('HTTP ingress', () => {
         ok: true, progress: { jobs: [], generatedAt: '2026-09-09T00:00:00.000Z' }
       });
       expect(syncProgress).toHaveBeenCalledExactlyOnceWith({
-        failedQuery: '', failedType: '', failedPage: 1, failedPageSize: 10
+        activeOnly: false, failedQuery: '', failedType: '', failedPage: 1, failedPageSize: 10
       });
       expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         loggerKey: 'SYNC_PROGRESS_SLOW',

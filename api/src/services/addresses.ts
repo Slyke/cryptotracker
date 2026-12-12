@@ -33,6 +33,7 @@ interface AddressRow {
   last_success_at_ms?: number | string | null;
   warnings_json?: string | null;
   work_active?: number | string;
+  refresh_failed?: number | string;
 }
 
 interface SelectionRow {
@@ -268,7 +269,7 @@ export class AddressService {
     }));
   }
 
-  async list() {
+  private async addressesWithHistory() {
     const rows = await this.db.query<AddressRow>({
       sql: `
         SELECT tracked_addresses.*, address_sync_state.status,
@@ -281,7 +282,14 @@ export class AddressService {
             WHERE jobs.job_type = 'address.sync'
               AND jobs.resource_key = 'address:' || tracked_addresses.id
               AND jobs.status IN ('queued', 'running', 'retry')
-          ) AS work_active
+          ) AS work_active,
+          EXISTS (
+            SELECT 1 FROM jobs
+            WHERE jobs.job_type = 'address.sync'
+              AND jobs.resource_key = 'address:' || tracked_addresses.id
+              AND jobs.status = 'failed'
+              AND jobs.updated_at_ms > COALESCE(address_sync_state.updated_at_ms, 0)
+          ) AS refresh_failed
         FROM tracked_addresses
         LEFT JOIN address_sync_state ON address_sync_state.address_id = tracked_addresses.id
         WHERE tracked_addresses.deleted_at_ms IS NULL
@@ -289,9 +297,13 @@ export class AddressService {
       `
     });
     const staleBoundaryMs = Date.now() - this.runtime.config.sync.staleAfterMinutes * 60_000;
-    return Promise.all(rows.map(async (row) => {
+    return rows.map((row) => {
       const providerAvailable = this.adapters.has(row.network);
       const warnings = JSON.parse(row.warnings_json ?? '[]') as unknown[];
+      const completeness = providerAvailable ? row.status ?? 'syncing' : 'unavailable';
+      const stale = row.last_success_at_ms != null && Number(row.last_success_at_ms) < staleBoundaryMs;
+      const workActive = Boolean(row.work_active);
+      const failed = providerAvailable && !workActive && Boolean(row.refresh_failed);
       return {
         id: row.id,
         network: row.network,
@@ -300,13 +312,9 @@ export class AddressService {
         enabled: Boolean(Number(row.enabled)),
         privacyNotice: 'The configured external chain provider receives this public address.',
         history: {
-          status: !providerAvailable
-            ? 'unavailable'
-            : row.last_success_at_ms !== null
-              && row.last_success_at_ms !== undefined
-              && Number(row.last_success_at_ms) < staleBoundaryMs
-              ? 'stale'
-              : row.status ?? 'syncing',
+          status: failed ? 'error' : stale && completeness === 'complete' ? 'stale' : completeness,
+          completeness,
+          stale,
           oldestReconstructedAt: row.oldest_reconstructed_at_ms
             ? new Date(Number(row.oldest_reconstructed_at_ms)).toISOString()
             : null,
@@ -322,17 +330,38 @@ export class AddressService {
                   network: row.network
                 }
               ],
-          workActive: Boolean(Number(row.work_active ?? 0)),
-          providerHistoryAvailable: !warnings.some((warning) => (
+          workActive,
+          providerHistoryAvailable: providerAvailable && !warnings.some((warning) => (
             warning
             && typeof warning === 'object'
             && 'code' in warning
             && (warning as { code?: unknown }).code === 'ETHEREUM_HISTORY_PROVIDER_UNAVAILABLE'
           ))
-        },
-        assets: await this.selections({ addressId: row.id })
+        }
       };
+    });
+  }
+
+  async progress() {
+    const addresses = await this.addressesWithHistory();
+    return addresses.filter((address) => address.enabled).map(({ id, label, network, history }) => ({
+      id, label, network,
+      status: history.status,
+      completeness: history.completeness,
+      stale: history.stale,
+      workActive: history.workActive,
+      providerHistoryAvailable: history.providerHistoryAvailable,
+      oldest: history.oldestReconstructedAt,
+      lastSuccessfulSync: history.lastSuccessfulSync
     }));
+  }
+
+  async list() {
+    const addresses = await this.addressesWithHistory();
+    return Promise.all(addresses.map(async (address) => ({
+      ...address,
+      assets: await this.selections({ addressId: address.id })
+    })));
   }
 
   private validateSelectedAssets({
@@ -779,7 +808,7 @@ export class AddressService {
         const { addressId } = JSON.parse(job.payload_json) as { addressId: string };
         const address = await this.db.one<AddressRow & { cursor_json: string | null }>({
           sql: `
-            SELECT tracked_addresses.*, address_sync_state.cursor_json
+            SELECT tracked_addresses.*, address_sync_state.cursor_json, address_sync_state.status
             FROM tracked_addresses
             LEFT JOIN address_sync_state ON address_sync_state.address_id = tracked_addresses.id
             WHERE tracked_addresses.id = ?
@@ -1049,8 +1078,11 @@ export class AddressService {
         const cursorAdvanced = JSON.stringify(result.cursor) !== JSON.stringify(
           JSON.parse(address.cursor_json ?? '{}') as Record<string, unknown>
         );
+        // The final page can be empty. Completing history still changes which
+        // balances the portfolio can include, even if no event rows changed.
         const graphChanged = graphFingerprintBefore !== null
-          && graphFingerprintBefore !== await this.graphFingerprint({ addressId });
+          && (address.status !== result.completeness
+            || graphFingerprintBefore !== await this.graphFingerprint({ addressId }));
         const graphDataChanges = graphChanged
           ? [{
               domain: 'addresses' as const,
@@ -1211,7 +1243,7 @@ export class AddressService {
           address_id: address.id,
           canonical_asset_id: asset.canonicalAssetId,
           quantity: new Decimal(0),
-          balanceObserved: address.history.status === 'complete'
+          balanceObserved: address.history.completeness === 'complete'
         });
       }
     }
@@ -1286,7 +1318,8 @@ export class AddressService {
             : null
         ])),
         valueCurrency: quoteCurrency.toUpperCase(),
-        completeness: address.history.status,
+        completeness: address.history.completeness,
+        stale: address.history.stale,
         oldestReconstructedAt: address.history.oldestReconstructedAt,
         lastSuccessfulSync: address.history.lastSuccessfulSync,
         pricedCoveragePercent: row.balanceObserved ? valuation.coveragePercent : '0',
@@ -1461,7 +1494,7 @@ export class AddressService {
       for (const timestampMs of buckets) {
         const quantities: Record<string, string> = {};
         for (const assetId of addressAssetIds) {
-          if (address.history.status === 'complete') {
+          if (address.history.completeness === 'complete') {
             quantities[assetId] = balanceByTimestampAsset.get(`${timestampMs}:${assetId}`) ?? '0';
           }
           const assetObservations = observationsByAsset.get(assetId) ?? [];
@@ -1578,8 +1611,8 @@ export class AddressService {
       granularitySeconds: resolvedGranularitySeconds,
       overviewGranularity: resolvedGranularitySeconds,
       mixedGranularity: resolvedGranularitySeconds > requestedGranularitySeconds,
-      stale: addresses.some((address) => address.history.status === 'stale'),
-      partial: addresses.some((address) => ['partial', 'syncing', 'error', 'unavailable'].includes(address.history.status)),
+      stale: addresses.some((address) => address.history.stale),
+      partial: addresses.some((address) => address.history.completeness !== 'complete'),
       events,
       denominationOptions,
       series: [

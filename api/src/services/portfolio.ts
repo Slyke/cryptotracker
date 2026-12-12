@@ -27,6 +27,7 @@ interface PortfolioSnapshotRow {
 
 interface CurrentPortfolioQuantities {
   quantities: Map<string, Decimal>;
+  addressQuantities: Map<string, Decimal>;
   incompleteBalanceCount: number;
   addressCount: number;
   krakenAssetRowCount: number;
@@ -176,25 +177,19 @@ export class PortfolioService {
       }>({
         sql: `
           SELECT point.address_id, point.canonical_asset_id, point.quantity
-          FROM address_balance_points AS point
-          JOIN (
-            SELECT address_id, canonical_asset_id, MAX(bucket_start_ms) AS newest
-            FROM address_balance_points
-            WHERE granularity_seconds = 0
-            GROUP BY address_id, canonical_asset_id
-          ) AS latest
-            ON latest.address_id = point.address_id
-           AND latest.canonical_asset_id = point.canonical_asset_id
-           AND latest.newest = point.bucket_start_ms
+          FROM address_asset_selections AS selection
           JOIN tracked_addresses
-            ON tracked_addresses.id = point.address_id
+            ON tracked_addresses.id = selection.address_id
            AND tracked_addresses.enabled = 1
            AND tracked_addresses.deleted_at_ms IS NULL
-          JOIN address_asset_selections AS selection
-            ON selection.address_id = point.address_id
-           AND selection.canonical_asset_id = point.canonical_asset_id
-           AND selection.enabled = 1
-          WHERE point.granularity_seconds = 0
+          JOIN address_balance_points AS point ON point.id = (
+            SELECT id FROM address_balance_points
+            WHERE address_id = selection.address_id
+              AND canonical_asset_id = selection.canonical_asset_id
+              AND granularity_seconds = 0
+            ORDER BY bucket_start_ms DESC LIMIT 1
+          )
+          WHERE selection.enabled = 1
         `
       }),
       this.db.query<{
@@ -239,6 +234,7 @@ export class PortfolioService {
         quantity
       });
     }
+    const addressQuantities = new Map(quantities);
     for (const row of krakenRows) {
       addQuantity({
         quantities,
@@ -248,6 +244,7 @@ export class PortfolioService {
     }
     return {
       quantities,
+      addressQuantities,
       incompleteBalanceCount,
       addressCount: new Set(addressSelections.map((selection) => selection.address_id)).size,
       krakenAssetRowCount: krakenRows.length
@@ -331,9 +328,28 @@ export class PortfolioService {
       primaryCurrency: currencyConfig.primaryCurrency,
       timestampMs: capturedAtMs
     });
+    // Reuse the exact same balances and prices as the combined total. No
+    // address identifiers or synchronization state enter the summary cache.
+    let hasUnpricedAddresses = current.incompleteBalanceCount > 0;
+    const addressValues = Object.fromEntries(currencies.map((currency) => {
+      let total = new Decimal(0);
+      let priced = false;
+      for (const [assetId, quantity] of current.addressQuantities) {
+        const price = valuation.lookups.get(currency)!({ assetId, timestampMs: capturedAtMs });
+        if (price === null && !quantity.isZero()) {
+          if (currency === currencyConfig.primaryCurrency) hasUnpricedAddresses = true;
+          continue;
+        }
+        priced = true;
+        total = total.plus(quantity.times(price ?? 0));
+      }
+      return [currency, priced ? total.toString() : null];
+    }));
     return {
       capturedAtMs,
       primaryCurrency: currencyConfig.primaryCurrency,
+      addressValues,
+      hasUnpricedAddresses,
       values: Object.fromEntries(currencies.map((currency) => [
         currency,
         valuation.nonZeroAssetCount > 0 && valuation.pricedAssetCounts[currency] === 0
@@ -353,17 +369,13 @@ export class PortfolioService {
     const capturedAtMs = Date.now();
     const bucketMs = 30 * 60_000;
     const bucketStartMs = Math.floor(capturedAtMs / bucketMs) * bucketMs;
-    const [{ quantities, incompleteBalanceCount, addressCount, krakenAssetRowCount }, currencyConfig] = await Promise.all([
+    const [current, currencyConfig] = await Promise.all([
       this.currentQuantities(),
       this.configuredCurrencies()
     ]);
+    const { quantities, incompleteBalanceCount, addressCount, krakenAssetRowCount } = current;
     const valuation = await this.valueQuantitiesAt({
-      current: {
-        quantities,
-        incompleteBalanceCount,
-        addressCount,
-        krakenAssetRowCount
-      },
+      current,
       currencies: currencyConfig.currencies,
       primaryCurrency: currencyConfig.primaryCurrency,
       timestampMs: capturedAtMs

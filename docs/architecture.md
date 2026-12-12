@@ -28,13 +28,12 @@ flowchart LR
 
 ## Data boundaries
 
-The database is the canonical cache and job store. There is no Redis dependency. Successful graph-
-series reads also use a bounded five-second, per-process read-through cache that coalesces identical
-in-flight requests. The memory cache is not shared between replicas: a miss on any replica follows
-the normal database-backed service path. Market-series reads additionally coalesce concurrent
-tooltip-currency requests into one bounded history-row scan. Portfolio and address valuation
-series rank all requested quote currencies in one database query rather than one query per
-currency.
+The database is the canonical cache and job store. Optional Redis caching shares saved Dashboard
+charts and portfolio and Kraken summaries across replicas. Current portfolio and address subtotals
+share one set of enabled balances and market observations. Single-time valuations seek the latest
+eligible bucket per asset and quote using the time index, then rank provider observations in that
+bucket. Historical series still rank observations across the requested range. Sync status is read
+separately so changes in coverage or freshness can appear while totals are cached.
 
 - Decimal quantities and values are stored as strings and calculated with `decimal.js`.
 - UTC epoch milliseconds are used for bucket keys; API and export metadata include UTC timestamps.

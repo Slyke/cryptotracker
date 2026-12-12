@@ -23,6 +23,7 @@ const fixture = async (registeredPlans = [plan]) => {
   const client = {
     isReady: true,
     get: vi.fn(async (key: string) => values.get(key) ?? null),
+    exists: vi.fn(async (key: string) => Number(values.has(key))),
     hGet: vi.fn(async (_key: string, id: string) => plans.get(id) ?? null),
     hGetAll: vi.fn(async () => Object.fromEntries(plans)),
     set: vi.fn(async (key: string, value: string) => {
@@ -132,7 +133,8 @@ describe('graph cache refresh continuity', () => {
   it('does not rebuild unchanged cached charts on active page refreshes', async () => {
     const f = await fixture();
     await f.service.activate({ plans: [plan], inactivityMinutes: 1 });
-    await vi.waitFor(() => expect(f.client.get).toHaveBeenCalledWith(resultKey(plan)));
+    await vi.waitFor(() => expect(f.client.exists).toHaveBeenCalledWith(resultKey(plan)));
+    expect(f.client.get).not.toHaveBeenCalledWith(resultKey(plan));
     await f.service.activate({ plans: [plan], inactivityMinutes: 1 });
     expect(await f.service.getOrLoad({ plan, load: vi.fn() })).toBe(body('old'));
     expect(f.load).not.toHaveBeenCalled();
@@ -176,6 +178,21 @@ describe('graph cache refresh continuity', () => {
     secondWork.resolve('second');
     await second;
     expect(f.values.get(resultKey(plan))).toBe(body('second'));
+    expect(f.values.has(resultKey(plan) + ':refresh')).toBe(false);
+  });
+
+  it('combines a burst of changes during a slow refresh into one follow-up query', async () => {
+    const f = await fixture();
+    const work = deferred();
+    f.load.mockReturnValueOnce(work.promise);
+    const first = f.service.refreshAffected(changes);
+    await vi.waitFor(() => expect(f.load).toHaveBeenCalledOnce());
+    const updates = Array.from({ length: 8 }, () => f.service.refreshAffected(changes));
+    await vi.waitFor(() => expect(f.client.setEx).toHaveBeenCalledTimes(9));
+    work.resolve('old calculation');
+    await Promise.all([first, ...updates]);
+    expect(f.load).toHaveBeenCalledTimes(2);
+    expect(f.values.get(resultKey(plan))).toBe(body('fresh'));
     expect(f.values.has(resultKey(plan) + ':refresh')).toBe(false);
   });
 

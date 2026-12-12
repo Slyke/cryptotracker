@@ -294,6 +294,22 @@ describe('recorded provider fixtures', () => {
     });
   });
 
+  it('counts only confirmed Esplora transactions when detecting a full backfill page', async () => {
+    const runtime = await createTestRuntime();
+    const transactions = Array.from({ length: 26 }, (_, index) => ({
+      txid: 'tx-' + index,
+      status: { confirmed: index >= 2, block_height: 100, block_time: 1 },
+      vin: [], vout: []
+    }));
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) =>
+      String(input).endsWith('/blocks/tip/height') ? new Response('110') : Response.json(transactions)));
+    const adapter = createChainAdapters(runtime).get('bitcoin')!;
+    const result = await adapter.fetchHistory({ address: 'fixture', selectedAssets: [], cursor: {} });
+    expect(result.transactions).toHaveLength(26);
+    expect(result.completeness).toBe('complete');
+    expect(result.cursor).toMatchObject({ lastSeenTxid: 'tx-25', backfillComplete: true });
+  });
+
   it('uses the Esplora tip fixture for finality and returns a resumable cursor', async () => {
     const runtime = await createTestRuntime();
     const requested: string[] = [];

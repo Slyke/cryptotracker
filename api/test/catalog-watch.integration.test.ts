@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { JobQueue } from '../src/jobs/queue.js';
+import { AddressService } from '../src/services/addresses.js';
 import { DiagnosticsService } from '../src/services/diagnostics.js';
 import { MarketService } from '../src/services/market.js';
 import { openMigratedTestDatabase } from './helpers.js';
@@ -117,7 +118,7 @@ describe('ranked catalog watch actions', () => {
       });
 
       const progress = await new DiagnosticsService(
-        db, runtime, market, null as never, null as never
+        db, runtime, market, new AddressService(db, runtime, new Map(), null as never), null as never
       ).syncProgress();
       const savedDashboardSeries = await market.getSeries({
         assetIds: ['ethereum'],

@@ -4,6 +4,8 @@ import { AppError } from '../src/errors.js';
 import { JobQueue } from '../src/jobs/queue.js';
 import { databaseInternals, openDatabase } from '../src/db/index.js';
 import { AddressService } from '../src/services/addresses.js';
+import { DiagnosticsService } from '../src/services/diagnostics.js';
+import { PortfolioService } from '../src/services/portfolio.js';
 import { createTestLogger, createTestRuntime, openMigratedTestDatabase } from './helpers.js';
 
 const requiredTables = [
@@ -545,6 +547,12 @@ describe('database migrations and persistent jobs', () => {
         new Map(),
         new JobQueue(postgres, createTestLogger({ runtime: postgresRuntime }), 1)
       );
+      const progress = await new DiagnosticsService(
+        postgres, postgresRuntime, null as never, addressService, null as never
+      ).syncProgress();
+      expect(progress.addresses.some((address) => address.id === addressId)).toBe(true);
+      const portfolio = await new PortfolioService(postgres, postgresRuntime).current();
+      expect(Number(portfolio.addressValues.CAD)).toBeGreaterThan(0);
       expect((await addressService.holdings({
         quoteCurrency: 'CAD',
         quoteCurrencies: ['CAD', 'USD']
