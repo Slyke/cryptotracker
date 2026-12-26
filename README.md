@@ -83,7 +83,7 @@ See the [user guide](docs/user-guide.md), [HTTP API reference](docs/api.md), [im
 
 ## Image publishing
 
-Add the container release section of [`.env.example`](.env.example) to your local `.env`. Set `BUILD_VERSION` to the release tag (currently `v0.1.12`) and choose `podman` or `docker` for `BUILDER_BIN`. The script reads only build settings from this file.
+Add the container release section of [`.env.example`](.env.example) to your local `.env`. Set `BUILD_VERSION` to the release tag (currently `v0.1.13`) and choose `podman` or `docker` for `BUILDER_BIN`. The script reads only build settings from this file.
 
 Commit the release changes before building so the image labels and embedded build hash identify the source. The script checks any existing Git tag for the release against `HEAD`. It does not create a Git tag.
 

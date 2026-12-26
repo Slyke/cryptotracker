@@ -24,7 +24,7 @@ export const session = writable<SessionState>({
   user: null,
   csrfToken: null,
   build: {
-    version: '0.1.12',
+    version: '0.1.13',
     buildHash: 'unknown'
   },
   error: null
@@ -47,15 +47,18 @@ export const apiRequest = async <T>({
   url,
   method = 'GET',
   body,
+  signal,
   headers = {}
 }: {
   url: string;
   method?: string;
   body?: unknown;
+  signal?: AbortSignal;
   headers?: Record<string, string>;
 }): Promise<T> => {
   const response = await fetch(url, {
     method,
+    signal,
     headers: {
       accept: 'application/json',
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
@@ -162,7 +165,7 @@ export const bootstrapSession = async () => {
       user: null,
       csrfToken: null,
       build: {
-        version: '0.1.12',
+        version: '0.1.13',
         buildHash: 'unknown'
       },
       error: error instanceof ApiError && error.status !== 401 ? error.message : null
@@ -199,7 +202,7 @@ export const signOut = async () => {
     user: null,
     csrfToken: null,
     build: {
-      version: '0.1.12',
+      version: '0.1.13',
       buildHash: 'unknown'
     },
     error: null

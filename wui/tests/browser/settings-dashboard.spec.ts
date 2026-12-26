@@ -3,7 +3,7 @@ import { expect, test, type Page } from '@playwright/test';
 test.skip(!process.env.PLAYWRIGHT_BASE_URL, 'Set PLAYWRIGHT_BASE_URL to the WUI server.');
 
 // Keep these tests independent of the signed-in account and its saved preferences.
-const mockSession = async (page: Page) => {
+const mockSession = async (page: Page, overrides: Record<string, unknown> = {}) => {
   const settings = {
     locale: 'en-GB', timezone: 'Europe/London', theme: 'light', font: 'custom-font', contentWidth: '1440',
     primaryCurrency: 'GBP', tooltipCurrencies: ['GBP', 'EUR'], marketSource: 'coinbase',
@@ -15,7 +15,8 @@ const mockSession = async (page: Page) => {
     pollingIntervalsMinutes: {
       marketCoinGecko: 15, marketCoinbase: 10, marketKraken: 30,
       assetCatalog: 1440, addresses: 45, krakenAccount: 5
-    }
+    },
+    ...overrides
   };
   const patches: Record<string, unknown>[] = [];
   await page.route('**/api/**', async (route) => {
@@ -36,6 +37,90 @@ const mockSession = async (page: Page) => {
   });
   return patches;
 };
+
+const mockRefreshingChart = async (page: Page, savedLayout: boolean) => {
+  const graph = { id: 'total', name: 'Total', type: 'portfolio', config: { range: '7d' } };
+  await mockSession(page, {
+    graphDefaults: { dashboardAutoRefreshEnabled: true, dashboardRefreshIntervalSeconds: 30 },
+    savedGraphs: [graph],
+    dashboards: savedLayout
+      ? [{ id: 'main', rows: [{ id: 'row', name: 'Row', columns: 1, itemIds: [graph.id] }] }]
+      : []
+  });
+  await page.clock.install();
+  const ranges: Array<{ from: number; to: number }> = [];
+  await page.route('**/api/graph-cache/activity', (route) => route.fulfill({ json: {} }));
+  await page.route('**/api/portfolio/series**', (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const to = Number(params.get('to'));
+    ranges.push({ from: Number(params.get('from')), to });
+    return route.fulfill({ json: { data: {
+      granularitySeconds: ranges.length * 300, events: [], denominationOptions: [],
+      series: [{ id: 'total', label: 'Total', points: [{ timestampMs: to, value: '100' }] }]
+    } } });
+  });
+  const refresh = async () => {
+    const activation = page.waitForResponse('**/api/graph-cache/activity');
+    await page.clock.fastForward(30_100);
+    await activation;
+    await expect(page.locator('.card-grid[aria-busy]').first()).toHaveAttribute('aria-busy', 'false');
+  };
+  return { graph, ranges, refresh };
+};
+
+test('dashboard updates chart data in place until the saved configuration changes', async ({ page }) => {
+  const { graph, ranges, refresh } = await mockRefreshingChart(page, true);
+  await page.goto('/dashboard');
+  await expect(page.getByText('300s resolved')).toBeVisible();
+  const canvas = await page.locator('.saved-chart canvas').evaluateHandle((element) => element);
+  for (let i = 1; i <= 3; i++) {
+    await refresh();
+    await expect(page.getByText(`${(i + 1) * 300}s resolved`)).toBeVisible();
+    expect(ranges[i]!.to).toBeGreaterThan(ranges[i - 1]!.to);
+    expect(await canvas.evaluate((element) => element.isConnected)).toBe(true);
+  }
+
+  graph.config.range = '24h';
+  await refresh();
+  await expect(page.getByText('1500s resolved')).toBeVisible();
+  expect(ranges[4]!.to - ranges[4]!.from).toBe(86_400_000);
+  expect(await canvas.evaluate((element) => element.isConnected)).toBe(false);
+});
+
+test('refreshes coalesce while a chart is loading on the default layout', async ({ page }) => {
+  const { ranges, refresh } = await mockRefreshingChart(page, false);
+  await page.goto('/dashboard');
+  await expect(page.getByText('300s resolved')).toBeVisible();
+  const pending = Promise.withResolvers<void>();
+  const started = page.waitForRequest('**/api/portfolio/series**');
+  await page.route('**/api/portfolio/series**', async (route) => {
+    await pending.promise;
+    await route.fallback();
+  }, { times: 1 });
+  await refresh();
+  await started;
+  await refresh();
+  await refresh();
+  expect(ranges).toHaveLength(1);
+  pending.resolve();
+  await expect(page.getByText('900s resolved')).toBeVisible();
+  expect(ranges).toHaveLength(3);
+  expect(ranges[2]!.to - ranges[1]!.to).toBeGreaterThanOrEqual(60_000);
+});
+
+test('collapsing the graphs section cancels an outstanding series request', async ({ page }) => {
+  await mockRefreshingChart(page, true);
+  // Leave the first request pending until the chart is unmounted.
+  await page.route('**/api/portfolio/series**', () => {}, { times: 1 });
+  const started = page.waitForRequest('**/api/portfolio/series**');
+  await page.goto('/dashboard');
+  const request = await started;
+  const cancelled = page.waitForEvent('requestfailed', (failed) => failed === request);
+  await page.getByRole('button', { name: 'Collapse graphs' }).click();
+  await cancelled;
+  await page.getByRole('button', { name: 'Expand graphs' }).click();
+  await expect(page.getByText('300s resolved')).toBeVisible();
+});
 
 test('requires saved preferences before editing and retries a failed settings read', async ({ page }) => {
   const patches = await mockSession(page);

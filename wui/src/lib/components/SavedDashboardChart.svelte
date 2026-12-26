@@ -38,6 +38,10 @@
   let events: ChartEvent[] = [];
   let denominationOptions: ChartDenominationOption[] = [];
   let loading = true;
+  let mounted = false;
+  let scheduled = false;
+  let requestedEndMs: number | null | undefined;
+  let activeRequest: AbortController | null = null;
   let error = '';
   let partial = false;
   let stale = false;
@@ -167,10 +171,15 @@
   };
 
   const load = async () => {
+    if (!mounted) return;
+    requestedEndMs = rangeEndMs;
+    const controller = new AbortController();
+    activeRequest = controller;
+    const { signal } = controller;
     loading = true;
     error = '';
-    const { from, to } = rangeWindow();
     try {
+      const { from, to } = rangeWindow();
       currentPrimaryCurrency = primaryCurrency.trim().toUpperCase()
         || stringConfig('primaryCurrency', stringConfig('currency', 'CAD')).toUpperCase();
       fallbackTooltipCurrencies = [...tooltipCurrencies];
@@ -192,6 +201,7 @@
             granularitySeconds: number;
           };
         }>({
+          signal,
           url: `/api/portfolio/series?from=${from}&to=${to}&granularitySeconds=${stringConfig('granularity', 'auto')}&quoteCurrencies=${encodeURIComponent(currencies.join(','))}&${cache}`
         });
         const selectedGranularity = Number(stringConfig('granularity', 'auto'));
@@ -276,7 +286,7 @@
           });
           return [
             quoteCurrency,
-            await apiRequest<MarketSeriesPayload>({ url: `/api/market/series?${params}` })
+            await apiRequest<MarketSeriesPayload>({ url: `/api/market/series?${params}`, signal })
           ] as const;
         }));
         const payloadByCurrency = new Map(payloads);
@@ -377,6 +387,7 @@
             granularitySeconds: number;
           };
         }>({
+          signal,
           url: `/api/kraken/series?from=${from}&to=${to}&granularitySeconds=${stringConfig('granularity', 'auto')}&quoteCurrencies=${tooltipCurrencyQuery}&${cache}`
         });
         const configured = Array.isArray(graph.config.seriesIds)
@@ -408,6 +419,7 @@
             denominationOptions: ChartDenominationOption[];
           };
         }>({
+          signal,
           url: `/api/addresses/series?quoteCurrency=${currency}&quoteCurrencies=${tooltipCurrencyQuery}&from=${from}&to=${to}&granularitySeconds=${granularity}&${cache}`
         });
         series = payload.data.series;
@@ -418,20 +430,33 @@
         resolvedGranularity = payload.data.granularitySeconds;
       }
     } catch (caught) {
+      if (signal.aborted) return;
+      controller.abort();
       error = caught instanceof Error ? caught.message : 'Saved graph could not load.';
       series = [];
+      events = [];
+      denominationOptions = [];
+      partial = false;
+      stale = false;
     } finally {
+      activeRequest = null;
       loading = false;
+      scheduled = false;
     }
   };
 
+  // Read the latest range when the queue slot opens. Ticks during a slow
+  // request trigger a single follow-up once the current request finishes.
+  $: if (mounted && !scheduled && requestedEndMs !== rangeEndMs) {
+    scheduled = true;
+    void queueDashboardGraphLoad(load);
+  }
+
   onMount(() => {
-    let destroyed = false;
-    void queueDashboardGraphLoad(async () => {
-      if (!destroyed) await load();
-    });
+    mounted = true;
     return () => {
-      destroyed = true;
+      mounted = false;
+      activeRequest?.abort();
     };
   });
 </script>

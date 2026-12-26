@@ -95,6 +95,8 @@
   let krakenValues: Record<string, string | null> = {};
   let knownValues: Record<string, string | null> = {};
   let graphRangeEndMs = 0;
+  let chartKeys = new Map<string, string>();
+  const fallbackLayoutIds: string[] = [];
 
   const refreshIntervals = [
     { seconds: 30, label: 'Every 30 seconds' },
@@ -282,17 +284,21 @@
       const settingsPayload = await apiRequest<{ settings: typeof settings }>({ url: '/api/settings' });
       if (destroyed) return;
       settings = settingsPayload.settings;
+      // Keep the generated dashboard and row stable until a layout is saved.
+      let fallbackIndex = 0;
       settings.dashboards = normalizeDashboards({
         dashboards: settings.dashboards,
         legacyRows: settings.dashboardRows ?? [],
         savedGraphs: settings.savedGraphs,
-        defaultColumns: settings.dashboardGraphColumns
+        defaultColumns: settings.dashboardGraphColumns,
+        createId: () => (fallbackLayoutIds[fallbackIndex++] ??= crypto.randomUUID())
       });
       const dashboardGraphIds = new Set(settings.dashboards.flatMap((dashboard) => (
         dashboard.rows.flatMap((row) => row.itemIds)
       )));
+      const dashboardGraphs = settings.savedGraphs.filter((graph) => dashboardGraphIds.has(graph.id));
       const cachePlans = dashboardGraphCachePlans({
-        graphs: settings.savedGraphs.filter((graph) => dashboardGraphIds.has(graph.id)),
+        graphs: dashboardGraphs,
         primaryCurrency: settings.primaryCurrency,
         tooltipCurrencies: settings.tooltipCurrencies,
         now: Date.now()
@@ -371,7 +377,17 @@
       // Only charts need to wait for their Redis plans. A slow or failed
       // request for one card should leave the other cards usable.
       const results = await Promise.allSettled([
-        cacheActivation.then(() => { graphRangeEndMs = Date.now(); }),
+        cacheActivation.then(() => {
+          // Recreate a chart only when its initial settings change. Keying on
+          // every tick kept previous charts and their series alive in the row.
+          chartKeys = new Map(dashboardGraphs
+            .filter((graph) => graph.config.dashboardView !== 'table')
+            .map((graph) => [
+              graph.id,
+              JSON.stringify([graph, settings.primaryCurrency, settings.tooltipCurrencies])
+            ]));
+          graphRangeEndMs = Date.now();
+        }),
         apiRequest<{ assets: typeof watchlist }>({ url: '/api/watchlist/assets' })
           .then((payload) => { watchlist = payload.assets; }),
         apiRequest<{ summary: typeof kraken }>({
@@ -877,7 +893,7 @@
             {/if}
             {#if dashboardRow.itemIds.length > 0}
               <div class="dashboard-row-grid" style={`--dashboard-columns:${dashboardRow.columns}`}>
-                {#each dashboardRow.itemIds as itemId, itemIndex (itemId)}
+                {#each dashboardRow.itemIds as itemId, itemIndex (chartKeys.get(itemId) ?? itemId)}
                   {@const item = itemForId(itemId)}
                   {#if item}
                     <div class="dashboard-item-shell">
@@ -922,19 +938,17 @@
                       {/if}
                       {#if item.config.dashboardView === 'table'}
                         <SavedDashboardTable {item} minimalChrome={hideFluff} on:hide={hideGraph} on:remove={removeGraph} />
-                      {:else if graphRangeEndMs > 0}
-                        {#key graphRangeEndMs}
-                          <SavedDashboardChart
-                            graph={item}
-                            minimalChrome={hideFluff}
-                            hideActions={minimalMode}
-                            primaryCurrency={settings.primaryCurrency}
-                            tooltipCurrencies={settings.tooltipCurrencies}
-                            rangeEndMs={graphRangeEndMs}
-                            on:hide={hideGraph}
-                            on:remove={removeGraph}
-                          />
-                        {/key}
+                      {:else if chartKeys.has(itemId)}
+                        <SavedDashboardChart
+                          graph={item}
+                          minimalChrome={hideFluff}
+                          hideActions={minimalMode}
+                          primaryCurrency={settings.primaryCurrency}
+                          tooltipCurrencies={settings.tooltipCurrencies}
+                          rangeEndMs={graphRangeEndMs}
+                          on:hide={hideGraph}
+                          on:remove={removeGraph}
+                        />
                       {/if}
                     </div>
                   {/if}
